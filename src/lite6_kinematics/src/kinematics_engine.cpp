@@ -20,6 +20,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace lite6_kinematics {
 namespace {
@@ -55,9 +56,10 @@ std::string IKDiagnostics::summary() const {
 bool KinematicsEngine::load_limits(const std::string& file) {
   try {
     const auto root = YAML::LoadFile(file);
+    std::array<JointLimit,6> joint_limits;
     for (size_t i=0;i<6;++i) {
       const auto n = root["joint_limits"]["joint" + std::to_string(i+1)];
-      auto& lim=joint_limits_[i];
+      auto& lim=joint_limits[i];
       lim.min_pos=n["min_pos"].as<double>(); lim.max_pos=n["max_pos"].as<double>();
       lim.max_vel=n["max_vel"].as<double>(); lim.max_acc=n["max_acc"].as<double>();
       // Required: do not silently fall back to 10 * acceleration.
@@ -68,13 +70,17 @@ bool KinematicsEngine::load_limits(const std::string& file) {
             lim.max_vel>0&&lim.max_acc>0&&lim.max_jerk>0)) return false;
     }
     const auto c=root["cartesian_limits"];
-    cart_limits_={c["max_trans_vel"].as<double>(),c["max_trans_acc"].as<double>(),
-                  c["max_rot_vel"].as<double>(),c["max_rot_acc"].as<double>()};
-    if (!(cart_limits_.max_trans_vel>0&&cart_limits_.max_trans_acc>0&&
-          cart_limits_.max_rot_vel>0&&cart_limits_.max_rot_acc>0)) return false;
+    const CartesianLimit cart_limits{c["max_trans_vel"].as<double>(),c["max_trans_acc"].as<double>(),
+                                    c["max_rot_vel"].as<double>(),c["max_rot_acc"].as<double>()};
+    for (double value : {cart_limits.max_trans_vel,cart_limits.max_trans_acc,
+                        cart_limits.max_rot_vel,cart_limits.max_rot_acc}) {
+      if (!std::isfinite(value)||value<=0) return false;
+    }
     const double s=root["singularity_threshold"].as<double>();
     const double j=root["quadrant_jump_threshold"].as<double>();
     if (!std::isfinite(s)||s<=0||!std::isfinite(j)||j<=0) return false;
+    joint_limits_=joint_limits;
+    cart_limits_=cart_limits;
     singularity_threshold_=s;
     quadrant_jump_threshold_=j;
     return true;
@@ -87,17 +93,19 @@ bool KinematicsEngine::load_limits(const std::string& file) {
 bool KinematicsEngine::load_ik_config(const std::string& file) {
   try {
     auto root=YAML::LoadFile(file);
-    ground_size_=root["ground_plane"]["size"].as<std::vector<double>>();
-    ground_pos_=root["ground_plane"]["position"].as<std::vector<double>>();
+    auto ground_size=root["ground_plane"]["size"].as<std::vector<double>>();
+    auto ground_pos=root["ground_plane"]["position"].as<std::vector<double>>();
     auto weights=root["ik_weights"].as<std::vector<double>>();
-    if (ground_size_.size()!=3||ground_pos_.size()!=3||weights.size()!=6) return false;
+    if (ground_size.size()!=3||ground_pos.size()!=3||weights.size()!=6) return false;
     for (size_t i=0;i<3;++i) {
-      if (!(std::isfinite(ground_pos_[i])&&std::isfinite(ground_size_[i])&&ground_size_[i]>0)) return false;
+      if (!(std::isfinite(ground_pos[i])&&std::isfinite(ground_size[i])&&ground_size[i]>0)) return false;
     }
     for(size_t i=0;i<6;++i) {
       if (!(std::isfinite(weights[i])&&weights[i]>0)) return false;
-      ik_weights_[i]=weights[i];
     }
+    ground_size_=std::move(ground_size);
+    ground_pos_=std::move(ground_pos);
+    std::copy(weights.begin(),weights.end(),ik_weights_.begin());
     return true;
   } catch (const std::exception& e) {
     std::cerr<<"[KinematicsEngine] IK config: "<<e.what()<<'\n';
@@ -107,31 +115,37 @@ bool KinematicsEngine::load_ik_config(const std::string& file) {
 
 bool KinematicsEngine::init_robot_model(const std::string& urdf, const std::string& srdf) {
   try {
-    pinocchio::urdf::buildModel(urdf,pin_model_);
-    const auto flange = pin_model_.getFrameId("link6");
-    const auto tcp = pin_model_.getFrameId("link_eef");
-    const auto nframes = static_cast<pinocchio::FrameIndex>(pin_model_.nframes);
+    pinocchio::Model model;
+    pinocchio::GeometryModel geometry;
+    pinocchio::urdf::buildModel(urdf,model);
+    const auto flange = model.getFrameId("link6");
+    const auto tcp = model.getFrameId("link_eef");
+    const auto base = model.getFrameId("link_base");
+    const auto nframes = static_cast<pinocchio::FrameIndex>(model.nframes);
+    if (base >= nframes) throw std::runtime_error("Expected link_base frame");
     if (flange >= nframes || tcp >= nframes ||
-        pin_model_.frames[flange].parentJoint != pin_model_.frames[tcp].parentJoint) {
+        model.frames[flange].parentJoint != model.frames[tcp].parentJoint) {
       throw std::runtime_error("Expected a fixed flange-to-TCP transform");
     }
-    flange_to_tcp_ = pin_model_.frames[flange].placement.actInv(
-      pin_model_.frames[tcp].placement).toHomogeneousMatrix();
-    tcp_frame_id_ = tcp;
+    if (model.nq!=6||model.nv!=6) throw std::runtime_error("Expected six 1-DoF joints");
+    const Eigen::Matrix4d flange_to_tcp = model.frames[flange].placement.actInv(
+      model.frames[tcp].placement).toHomogeneousMatrix();
     std::vector<std::string> dirs;
     for(const auto& pkg:ament_index_cpp::get_packages_with_prefixes()) dirs.push_back(pkg.second+"/share");
-    pinocchio::urdf::buildGeom(pin_model_,urdf,pinocchio::COLLISION,geom_model_,dirs);
-    geom_model_.addAllCollisionPairs();
-    pinocchio::srdf::removeCollisionPairs(pin_model_,geom_model_,srdf);
+    pinocchio::urdf::buildGeom(model,urdf,pinocchio::COLLISION,geometry,dirs);
+    geometry.addAllCollisionPairs();
+    pinocchio::srdf::removeCollisionPairs(model,geometry,srdf);
     auto ground=std::make_shared<coal::Box>(ground_size_[0],ground_size_[1],ground_size_[2]);
-    auto base=pin_model_.getFrameId("link_base");
-    const auto joint=pin_model_.frames[base].parentJoint;
+    const auto joint=model.frames[base].parentJoint;
     pinocchio::GeometryObject object("ground_plane",joint,base,
       pinocchio::SE3(Eigen::Matrix3d::Identity(),Eigen::Vector3d(ground_pos_[0],ground_pos_[1],ground_pos_[2])),ground);
-    geom_model_.addGeometryObject(object);
-    const size_t last=geom_model_.geometryObjects.size()-1;
-    for(size_t i=0;i<last;++i) geom_model_.addCollisionPair(pinocchio::CollisionPair(i,last));
-    if (pin_model_.nq!=6||pin_model_.nv!=6) throw std::runtime_error("Expected six 1-DoF joints");
+    geometry.addGeometryObject(object);
+    const size_t last=geometry.geometryObjects.size()-1;
+    for(size_t i=0;i<last;++i) geometry.addCollisionPair(pinocchio::CollisionPair(i,last));
+    pin_model_=std::move(model);
+    geom_model_=std::move(geometry);
+    flange_to_tcp_=flange_to_tcp;
+    tcp_frame_id_=tcp;
     return true;
   } catch(const std::exception& e) {
     std::cerr<<"[KinematicsEngine] model init: "<<e.what()<<'\n';
@@ -229,10 +243,10 @@ void KinematicsEngine::raw_inverse_kinematics(const Eigen::Matrix4d& T, double c
     t2 = R23 * t1 - Yt;
     t3 = R13 * t1 - Xt;
     t4 = atan2(t2, t3);
-    t5 = -0.32e2;
     t6 = 0.256e3;
-    t5 = R13 * R13 + R23 * R23 + t5 * (R13 * Xt + R23 * Yt) + t6 * (Xt * Xt + Yt * Yt);
-    t5 = pow(t5, -0.1e1 / 0.2e1);
+    // The public solver rejects the degenerate shoulder axis before this division.
+    // hypot avoids cancellation in the expanded squared-radius expression.
+    t5 = 1.0 / std::hypot(R13 - 16.0 * Xt, R23 - 16.0 * Yt);
     t7 = t5 * (-pow(t2, 0.2e1) - pow(t3, 0.2e1));
     t8 = -0.487e3 / 0.2000e4;
     t1 = -R33 * t1 + Zt + t8;
@@ -413,6 +427,10 @@ IKResult KinematicsEngine::solve_optimal_ik(const Eigen::Matrix4d& T,
     if(diagnostics) diagnostics->input_error="Non-finite IK target or reference joints";
     return IKResult::ERR_NO_MATH_SOLUTION;
   }
+  if ((T.row(3)-Eigen::RowVector4d(0.0,0.0,0.0,1.0)).norm()>1e-10) {
+    if(diagnostics) diagnostics->input_error="IK target bottom row must be [0, 0, 0, 1]";
+    return IKResult::ERR_NO_MATH_SOLUTION;
+  }
   if ((T.topLeftCorner<3,3>().transpose()*T.topLeftCorner<3,3>()-
        Eigen::Matrix3d::Identity()).norm()>1e-5 ||
        std::abs(T.topLeftCorner<3,3>().determinant()-1.0)>1e-5) {
@@ -422,7 +440,14 @@ IKResult KinematicsEngine::solve_optimal_ik(const Eigen::Matrix4d& T,
 
   double raw[8][6];
   // The analytical solver targets the original flange; all public poses use TCP.
-  raw_inverse_kinematics(T * flange_to_tcp_.inverse(),raw);
+  const Eigen::Matrix4d flange_target=T * flange_to_tcp_.inverse();
+  const double wrist_x=flange_target(0,3)-0.0625*flange_target(0,2);
+  const double wrist_y=flange_target(1,3)-0.0625*flange_target(1,2);
+  if (std::hypot(wrist_x,wrist_y)<=1e-10) {
+    if(diagnostics) diagnostics->input_error="Shoulder-axis singularity: wrist center lies on the base axis";
+    return IKResult::ERR_SINGULARITY;
+  }
+  raw_inverse_kinematics(flange_target,raw);
   struct Candidate {std::array<double,6> q; double cost;};
   std::vector<Candidate> candidates;
   bool blocked=false, jumped=false, singular=false;

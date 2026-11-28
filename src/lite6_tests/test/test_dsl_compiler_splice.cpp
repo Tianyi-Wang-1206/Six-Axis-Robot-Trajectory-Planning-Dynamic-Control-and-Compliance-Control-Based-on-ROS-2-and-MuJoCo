@@ -516,6 +516,27 @@ TEST_F(DslCompilerSpliceFixture, DslParserSecurityBudgetsSyntaxAndSemantics)
   EXPECT_NEAR(ast.statements[6].impedance_params->kt[0], 350.0, 1e-9);
   EXPECT_NEAR(ast.statements[6].impedance_params->dt[1], 0.85, 1e-9);
   EXPECT_EQ(ast.statements[6].impedance_params->end_behavior, 1U);  // hold=true
+  EXPECT_DOUBLE_EQ(ast.statements[6].impedance_params->transition_time,
+    lite6_interfaces::contract::kDefaultImpedanceTransitionTimeSec);
+
+  // DSL admission and emitted goals share the controller transition contract, including zero.
+  for (double value : {lite6_interfaces::contract::kMinTransitionTimeSec, 0.005,
+      lite6_interfaces::contract::kMaxTransitionTimeSec}) {
+    const std::string source = "ImpedanceCartesian(transition_time=" + std::to_string(value) +
+      ") { MoveL(Pose(xyz=[0.24,0,0.2], rpy=[3.14159,0,0])) }\n";
+    ASTProgram parsed;
+    diags.clear();
+    ASSERT_TRUE(DSLParser::parse(source, parsed, diags));
+    ASSERT_EQ(parsed.statements.size(), 1u);
+    EXPECT_DOUBLE_EQ(parsed.statements.front().impedance_params->transition_time, value);
+  }
+  for (const char * value : {"-0.001", "5.001", "1e999"}) {
+    const std::string source = std::string("ImpedanceCartesian(transition_time=") + value +
+      ") { MoveL(Pose(xyz=[0.24,0,0.2], rpy=[3.14159,0,0])) }\n";
+    ASTProgram parsed;
+    diags.clear();
+    EXPECT_FALSE(DSLParser::parse(source, parsed, diags));
+  }
 
   // Also compile valid_full end-to-end and strictly audit the compiled program!
   CompiledProgram full_prog;
@@ -524,6 +545,25 @@ TEST_F(DslCompilerSpliceFixture, DslParserSecurityBudgetsSyntaxAndSemantics)
   ASSERT_TRUE(compiler_->compile(valid_full, q0, full_prog, diags))
     << (diags.empty() ? "" : (diags.front().code + ": " + diags.front().message));
   audit_compiled_program_strict(full_prog);
+  bool found_impedance = false;
+  for (const auto & block : full_prog.blocks) {
+    if (block.type == ExecutionBlockType::IMPEDANCE_TRAJECTORY) {
+      found_impedance = true;
+      EXPECT_DOUBLE_EQ(block.impedance_goal.transition_time,
+        lite6_interfaces::contract::kDefaultImpedanceTransitionTimeSec);
+    }
+  }
+  EXPECT_TRUE(found_impedance);
+  std::string explicit_zero = valid_full;
+  explicit_zero.replace(explicit_zero.find("hold=true"), std::string("hold=true").size(),
+    "hold=true, transition_time=0");
+  diags.clear();
+  ASSERT_TRUE(compiler_->compile(explicit_zero, q0, full_prog, diags));
+  for (const auto & block : full_prog.blocks) {
+    if (block.type == ExecutionBlockType::IMPEDANCE_TRAJECTORY) {
+      EXPECT_DOUBLE_EQ(block.impedance_goal.transition_time, 0.0);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

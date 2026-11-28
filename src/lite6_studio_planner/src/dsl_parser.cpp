@@ -1386,10 +1386,14 @@ private:
         params.null_damping = num.number;
       } else if (key.lexeme == "transition_time") {
         const Token & num = expect(TokenKind::NUMBER, "transition_time [s]", block_idx);
-        if (num.number < 0.01 || num.number > 5.0) {
+        if (!std::isfinite(num.number) ||
+            num.number < lite6_interfaces::contract::kMinTransitionTimeSec ||
+            num.number > lite6_interfaces::contract::kMaxTransitionTimeSec) {
           throw ParseError(
             D::STAGE_SEMANTIC, key.line, key.column, block_idx, "ERR_IMPEDANCE_GAIN",
-            "Parameter 'transition_time'=" + std::to_string(num.number) + " s must lie in [0.01, 5.0]");
+            "Parameter 'transition_time'=" + std::to_string(num.number) + " s must lie in [" +
+            std::to_string(lite6_interfaces::contract::kMinTransitionTimeSec) + ", " +
+            std::to_string(lite6_interfaces::contract::kMaxTransitionTimeSec) + "]");
         }
         params.transition_time = num.number;
       } else if (key.lexeme == "wrench_ff") {

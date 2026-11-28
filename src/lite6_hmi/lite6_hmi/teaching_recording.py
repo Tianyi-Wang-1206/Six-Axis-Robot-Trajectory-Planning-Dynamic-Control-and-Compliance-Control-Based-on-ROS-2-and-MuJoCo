@@ -27,7 +27,7 @@ class TeachingRecording:
     def observe(self, stamp, q):
         if not self.active:
             return
-        if not math.isfinite(stamp) or not all(math.isfinite(x) for x in q):
+        if len(q) != 6 or not math.isfinite(stamp) or not all(math.isfinite(x) for x in q):
             self.stop()
             self.note = "Stopped: invalid encoder sample"
             return

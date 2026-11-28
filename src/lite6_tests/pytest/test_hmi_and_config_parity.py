@@ -29,12 +29,14 @@ import numpy as np
 import pytest
 import yaml
 from ament_index_python.packages import get_package_share_directory
-from PyQt5.QtCore import QObject, pyqtSignal
+from PyQt5.QtCore import QObject, pyqtSignal, QLocale
+from PyQt5.QtGui import QDoubleValidator
 from PyQt5.QtWidgets import QApplication
 
 import lite6_motion_contract as py_contract
 import lite6_shm_client as shm_client
 from lite6_hmi.compliance_tab import ComplianceTab
+from lite6_hmi.gui_main import PyQtHMI
 from lite6_hmi.supervisor_worker import Lite6StateMachine, ROS2Worker, _view_state
 from lite6_hmi.sysid_engine import SysIdEngine
 from lite6_hmi.teaching_recording import TeachingRecording
@@ -79,6 +81,11 @@ def qapp():
 # ---------------------------------------------------------------------------
 def test_cross_config_and_model_parameter_parity():
     ws_root = pathlib.Path(__file__).resolve().parents[3]
+    # Package-format 3 requires dependency declarations before the final export element.
+    for manifest in (ws_root / "src").glob("*/package.xml"):
+        tags = [element.tag for element in ET.parse(manifest).getroot()]
+        if "export" in tags:
+            assert tags[-1] == "export", f"Elements after export in {manifest}"
     desc = pathlib.Path(get_package_share_directory("lite6_description"))
     hw = pathlib.Path(get_package_share_directory("lite6_hardware"))
     kin = pathlib.Path(get_package_share_directory("lite6_kinematics"))
@@ -247,6 +254,37 @@ def test_debugging_hmi_view_state_and_error_mapping():
             label = ROS2Worker.get_planner_error_str(None, code)
             assert not label.startswith("Unknown"), f"Unmapped error code {attr}={code}"
     assert "Unknown ErrorCode (999)" == ROS2Worker.get_planner_error_str(None, 999)
+
+    # A restart heartbeat after the filter-reset threshold but before the watchdog
+    # must invalidate an Action whose response was lost with the old planner.
+    signal = types.SimpleNamespace(emit=lambda *args: None)
+    for gap, epoch in ((0.5, 11), (0.9, 11), (0.9, 2)):
+        old = _msg()
+        old.planner_epoch, old.revision = 10, 20
+        new = _msg()
+        new.planner_epoch, new.revision = epoch, 1
+        new.motion_allowed, new.controller_fresh = True, True
+        worker = types.SimpleNamespace(
+            state_lock=threading.RLock(), last_supervisor_rx_time=time.monotonic() - gap,
+            _planner_epoch=10, _revision=20, _motion_pending=True, _goal_epoch=3,
+            current_goal_handle=object(), _begin_pending=False, _sysid_session=0,
+            _recovery_session=0, _phase_actions=set(), supervisor_state=old,
+            _sysid_shm_enabled=False, teaching=TeachingRecording(), _last_view=None,
+            _manual_estop_active=False, _direct_estop_sent=False, _estop_requested_at=0.0,
+            state_signal=signal, estop_fault_signal=signal, _drive_supervisor_phase=lambda msg: None)
+        ROS2Worker._supervisor_cb(worker, new)
+        assert worker._planner_epoch == epoch
+        assert not worker._motion_pending and worker.current_goal_handle is None
+        assert worker._goal_epoch == 4
+        goal = IndustrialMotion.Goal()
+        goal.context = IndustrialMotion.Goal.CONTEXT_NORMAL
+        assert ROS2Worker._validate_motion_unlocked(worker, goal) is None
+        assert not ROS2Worker.check_watchdog(worker)
+        # Late responses from the old incarnation remain invalidated.
+        current_goal_epoch = worker._goal_epoch
+        worker.last_supervisor_rx_time = time.monotonic()
+        ROS2Worker._supervisor_cb(worker, new)
+        assert worker._goal_epoch == current_goal_epoch
 
 
 # ---------------------------------------------------------------------------
@@ -451,8 +489,19 @@ def test_studio_window_enum_tables_and_button_gating(qapp):
 # 5. Debugging HMI ComplianceTab Headless Widget & Gain Bounds Parity
 # ---------------------------------------------------------------------------
 def test_debugging_compliance_tab_headless(qapp):
-    class _StubDebugWorker:
+    class _StubDebugWorker(QObject):
+        telemetry_signal = pyqtSignal(dict)
+        state_signal = pyqtSignal(str, str)
+        sysid_yaml_signal = pyqtSignal(str)
+        sysid_preparation_signal = pyqtSignal()
+        command_error_signal = pyqtSignal(str)
+        estop_fault_signal = pyqtSignal(str)
+        recovery_complete_signal = pyqtSignal()
+        gripper_signal = pyqtSignal(object)
+        motion_feedback_signal = pyqtSignal(int, float, float)
+
         def __init__(self):
+            super().__init__()
             self.state_lock = threading.RLock()
             self.supervisor_state = SupervisorState()
             self.supervisor_state.mode = SupervisorState.MODE_NORMAL
@@ -460,6 +509,13 @@ def test_debugging_compliance_tab_headless(qapp):
             self.q_curr = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
             self.teaching = TeachingRecording()
             self.sent = []
+            self.state = Lite6StateMachine.IDLE
+            self.error_msg = ""
+            self.sysid_preparation_status = ""
+            self.last_gripper_rx_time = 0.0
+
+        def gripper_ready(self):
+            return False
 
         def _send_command(self, event, compliance=None, expected_revision=0, done=None):
             self.sent.append((event, compliance, expected_revision))
@@ -521,6 +577,30 @@ def test_debugging_compliance_tab_headless(qapp):
     finally:
         tab.timer.stop()
         tab.close()
+
+    # Test the actual main window under a comma-decimal system locale. The shared
+    # validator must accept Python-compatible decimal input and reject separators.
+    previous_locale = QLocale()
+    window = None
+    try:
+        QLocale.setDefault(QLocale(QLocale.German, QLocale.Germany))
+        window = PyQtHMI(worker)
+        for text in ("1.5", "-0.25", "0.50"):
+            assert window.float_validator.validate(text, len(text))[0] == QDoubleValidator.Acceptable
+            assert math.isfinite(float(text))
+        for text in ("1,5", "1,234", "1.234,5"):
+            assert window.float_validator.validate(text, len(text))[0] != QDoubleValidator.Acceptable
+        window.v_entry.setText("0.50")
+        window.sync_v_entry_to_slider()
+        assert window.v_slider.value() == 50
+        assert window.v_var_val() == pytest.approx(0.5)
+    finally:
+        QLocale.setDefault(previous_locale)
+        if window is not None:
+            window.watchdog_timer.stop()
+            window.gripper_timer.stop()
+            window.compliance_tab.timer.stop()
+            window.close()
 
 
 # ---------------------------------------------------------------------------

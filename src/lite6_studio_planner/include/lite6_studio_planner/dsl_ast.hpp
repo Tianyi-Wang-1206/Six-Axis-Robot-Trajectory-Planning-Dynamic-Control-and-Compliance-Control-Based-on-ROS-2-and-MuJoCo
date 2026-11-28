@@ -1,6 +1,7 @@
 #ifndef LITE6_STUDIO_PLANNER__DSL_AST_HPP_
 #define LITE6_STUDIO_PLANNER__DSL_AST_HPP_
 
+#include "lite6_interfaces/motion_contract.hpp"
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
 #include <array>
@@ -113,7 +114,7 @@ struct ImpedanceParams
   std::array<double, 3> kr{{10.0, 10.0, 10.0}};
   std::array<double, 3> dr{{0.8, 0.8, 0.8}};
   double null_damping = 0.15;
-  double transition_time = 0.15;
+  double transition_time = lite6_interfaces::contract::kDefaultImpedanceTransitionTimeSec;
   std::array<double, 6> wrench_ff{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   uint8_t end_behavior = 0;
 };

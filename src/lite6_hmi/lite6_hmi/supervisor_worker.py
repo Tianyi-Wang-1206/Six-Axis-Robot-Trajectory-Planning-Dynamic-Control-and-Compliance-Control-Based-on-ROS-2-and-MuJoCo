@@ -464,17 +464,20 @@ class ROS2Worker(QThread):
     def _supervisor_cb(self, msg):
         now = time.monotonic()
         with self.state_lock:
+            previous_epoch = self._planner_epoch
+            prolonged_outage = bool(
+                self.last_supervisor_rx_time and now - self.last_supervisor_rx_time > 0.8)
             # Reset incarnation/revision filters if supervisor went stale (prolonged outage).
-            if self.last_supervisor_rx_time and (now - self.last_supervisor_rx_time > 0.8):
+            if prolonged_outage:
                 self._planner_epoch = 0
                 self._revision = -1
             msg_epoch = int(getattr(msg, "planner_epoch", 0))
-            if msg_epoch != 0 and self._planner_epoch != 0:
-                if msg_epoch < self._planner_epoch:
+            if msg_epoch != 0 and previous_epoch != 0:
+                if msg_epoch < previous_epoch and not prolonged_outage:
                     # Drop delayed message from a superseded planner incarnation.
                     return
-                if msg_epoch > self._planner_epoch:
-                    # Rapid planner restart detected immediately via planner_epoch.
+                if msg_epoch != previous_epoch:
+                    # Preserve the old epoch across filter reset to invalidate lost Actions.
                     self._planner_epoch = msg_epoch
                     self._revision = -1
                     if self._motion_pending:
@@ -487,7 +490,7 @@ class ROS2Worker(QThread):
                     self._sysid_session = 0
                     self._recovery_session = 0
                     self._phase_actions.clear()
-            elif msg_epoch != 0:
+            if msg_epoch != 0:
                 self._planner_epoch = msg_epoch
             # A stale latched / out-of-order message cannot roll back the view.
             if msg.revision < self._revision:

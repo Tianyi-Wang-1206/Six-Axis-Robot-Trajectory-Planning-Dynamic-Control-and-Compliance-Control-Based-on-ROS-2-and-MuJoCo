@@ -34,6 +34,7 @@ from ament_index_python.packages import get_package_share_directory
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from geometry_msgs.msg import Pose
 from rclpy.action import ActionClient
+from control_msgs.action import FollowJointTrajectory
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -192,6 +193,8 @@ class DebuggingHilHarness:
         self.executor = None
         self.shm_reader = None
         self.sup_state = None
+        self.supervisor_rx_count = 0
+        self.last_supervisor_rx = 0.0
         self.ctrl_status = None
         self.controller_rx_count = 0
         self.last_controller_rx = 0.0
@@ -308,6 +311,15 @@ class DebuggingHilHarness:
         assert self.controller_rx_count - previous_count >= 3, "Controller heartbeat did not stabilize"
         assert time.monotonic() - self.last_controller_rx < 0.1
 
+        # Establish the downstream action endpoint before starting a planner that
+        # can advertise NORMAL before its own DDS action discovery has settled.
+        controller_probe = ActionClient(
+            self.node, FollowJointTrajectory, "/ctc_controller/follow_joint_trajectory")
+        try:
+            assert controller_probe.wait_for_server(timeout_sec=10.0), self.dump_logs()
+        finally:
+            controller_probe.destroy()
+
         _spawn(
             [
                 "ros2", "run", "lite6_planner", "lite6_planner_node",
@@ -334,6 +346,15 @@ class DebuggingHilHarness:
             timeout=20.0,
             desc="Debugging stack boot to MODE_NORMAL",
         )
+        # Require continuing healthy supervisor observations, not just its first
+        # Ready projection. Any watchdog fault here fails setup without recovery.
+        previous_count = self.supervisor_rx_count
+        self.spin_for(0.5)
+        assert self.supervisor_rx_count - previous_count >= 3, "Supervisor heartbeat did not stabilize"
+        assert time.monotonic() - self.last_supervisor_rx < 0.1
+        assert self.sup_state.mode == SupervisorState.MODE_NORMAL, self.sup_state.detail
+        assert self.sup_state.motion_allowed
+        assert self.sup_state.controller_fresh and self.sup_state.joint_states_fresh
 
     def _assert_procs_alive(self):
         for name, p in self.procs:
@@ -360,6 +381,8 @@ class DebuggingHilHarness:
         shutdown_harness(self)
 
     def _on_sup(self, msg: SupervisorState):
+        self.supervisor_rx_count += 1
+        self.last_supervisor_rx = time.monotonic()
         record_message(self, "supervisor", msg)
         self.sup_state = msg
 

@@ -142,9 +142,8 @@ void GripperControl::configure(const rclcpp::Node::SharedPtr & node)
         return;
       }
       if (!std::isfinite(request->max_force_override) ||
-          request->max_force_override < 0.0 ||
           request->max_force_override > params.max_force) {
-        response->detail = "max_force_override must be finite and in [0.0, configured max_force]";
+        response->detail = "max_force_override must be finite and <= configured max_force; nonpositive values use the default";
         return;
       }
       if (request->max_force_override > 0.0 && request->max_force_override < min_override) {

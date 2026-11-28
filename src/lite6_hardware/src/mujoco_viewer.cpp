@@ -161,6 +161,7 @@ public:
 
   ~Viewer()
   {
+    release();
     // All GL resources are freed while the owning context is still current.
     if (window_) {glfwMakeContextCurrent(window_.get());}
     mjr_freeContext(&context_);
@@ -232,7 +233,7 @@ public:
       if (deadline < now) {deadline = now;}
       std::this_thread::sleep_until(deadline);
     }
-    if (rclcpp::ok()) {release();}
+    release();
   }
 
 private:

@@ -165,7 +165,7 @@ class StateShmReader:
         )
 
     def read_joint_state(self):
-        """Return (JointStatePod, seq) when valid, or (None, 0)."""
+        """Return an independent (JointStatePod, seq) snapshot, or (None, 0)."""
         if not self._handle and not self._try_open():
             return None, 0
         ok = _LIB.lite6_shm_read_joint_state(
@@ -173,7 +173,7 @@ class StateShmReader:
         )
         if not ok:
             return None, 0
-        return self._pod, int(self._seq.value)
+        return JointStatePod.from_buffer_copy(self._pod), int(self._seq.value)
 
     def close(self):
         if getattr(self, "_handle", None):

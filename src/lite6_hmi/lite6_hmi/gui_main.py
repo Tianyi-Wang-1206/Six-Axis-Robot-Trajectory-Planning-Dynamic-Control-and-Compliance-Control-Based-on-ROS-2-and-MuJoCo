@@ -8,7 +8,7 @@ import numpy as np
 import rclpy
 from lite6_interfaces.action import IndustrialMotion
 from lite6_interfaces.srv import GripperCommand
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, QLocale
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QLineEdit, QTabWidget, QGroupBox,
@@ -137,6 +137,9 @@ class PyQtHMI(QMainWindow):
 
         # Shared double validator
         self.float_validator = QDoubleValidator(-10000.0, 10000.0, 4, self)
+        numeric_locale = QLocale.c()
+        numeric_locale.setNumberOptions(numeric_locale.numberOptions() | QLocale.RejectGroupSeparator)
+        self.float_validator.setLocale(numeric_locale)
         self.float_validator.setNotation(QDoubleValidator.StandardNotation)
 
         # Build HMI Layout

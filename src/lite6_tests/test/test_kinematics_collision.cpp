@@ -14,10 +14,15 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cfenv>
+#include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <random>
+#include <regex>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -28,6 +33,28 @@ namespace
 using lite6_kinematics::IKDiagnostics;
 using lite6_kinematics::IKResult;
 using lite6_kinematics::KinematicsEngine;
+
+std::string read_text(const std::string & path)
+{
+  std::ifstream file(path);
+  return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+class TemporaryFile
+{
+public:
+  TemporaryFile()
+  {
+    char pattern[] = "/tmp/lite6_kinematics_regression_XXXXXX";
+    const int fd = ::mkstemp(pattern);
+    if (fd < 0) {throw std::runtime_error("Cannot create regression fixture");}
+    ::close(fd);
+    path = pattern;
+  }
+  ~TemporaryFile() {std::remove(path.c_str());}
+  void write(const std::string & text) const {std::ofstream(path) << text;}
+  std::string path;
+};
 
 class KinematicsCollisionFixture : public ::testing::Test
 {
@@ -232,6 +259,33 @@ TEST_F(KinematicsCollisionFixture, AllIkResultCodesSingularityNonSo3AndQuadrantJ
   EXPECT_EQ(engine_.solve_optimal_ik(T_ready, q_nan, sols, false, &diag), IKResult::ERR_NO_MATH_SOLUTION);
   EXPECT_FALSE(diag.input_error.empty());
 
+  // Finite projective matrices are not valid homogeneous robot poses.
+  for (int col = 0; col < 4; ++col) {
+    Eigen::Matrix4d malformed = T_ready;
+    malformed(3, col) += 0.1;
+    EXPECT_EQ(engine_.solve_optimal_ik(malformed, q_ready, sols, false, &diag),
+      IKResult::ERR_NO_MATH_SOLUTION);
+    EXPECT_TRUE(sols.empty());
+    EXPECT_NE(diag.input_error.find("bottom row"), std::string::npos);
+  }
+
+  // Exact shoulder-axis degeneracy must be diagnosed before any inverse-radius division.
+  const auto & model = engine_.get_pin_model();
+  const auto flange = model.getFrameId("link6");
+  const Eigen::Matrix4d flange_to_tcp = model.frames[flange].placement.actInv(
+    model.frames[engine_.tcp_frame_id()].placement).toHomogeneousMatrix();
+  Eigen::Matrix4d on_axis = Eigen::Matrix4d::Identity();
+  on_axis(2, 3) = 0.5;
+  const Eigen::Matrix4d shoulder_target = on_axis * flange_to_tcp;
+  for (bool continuous : {false, true}) {
+    std::feclearexcept(FE_INVALID | FE_DIVBYZERO);
+    EXPECT_EQ(engine_.solve_optimal_ik(shoulder_target, q_ready, sols, continuous, &diag),
+      IKResult::ERR_SINGULARITY);
+    EXPECT_EQ(std::fetestexcept(FE_INVALID | FE_DIVBYZERO), 0);
+    EXPECT_TRUE(sols.empty());
+    EXPECT_NE(diag.input_error.find("Shoulder-axis singularity"), std::string::npos);
+  }
+
   // Non-SO(3) rotation matrices: reflection (det = -1), scaled (2*I), non-orthogonal.
   {
     Eigen::Matrix4d T_refl = T_ready;
@@ -330,6 +384,65 @@ TEST_F(KinematicsCollisionFixture, CoalTrueGroundAndSelfCollisionAndConfigLoader
   EXPECT_LT(engine_.tcp_frame_id(), static_cast<pinocchio::FrameIndex>(engine_.get_pin_model().nframes));
   auto data_ws = engine_.create_data_workspace();
   EXPECT_LT(pose_pos_error(engine_.forward_pose(q_ready), engine_.forward_pose(q_ready, data_ws)), 1e-12);
+
+  // Failed reloads preserve all accepted limits, including late validation failures.
+  const auto saved_limits = engine_.get_joint_limits();
+  const auto saved_cart = engine_.get_cartesian_limits();
+  const double saved_sigma = engine_.get_singularity_threshold();
+  const std::string limits_yaml = read_text(kin_ + "/config/kinematic_limits.yaml");
+  ASSERT_FALSE(limits_yaml.empty());
+  TemporaryFile temporary;
+  auto unchanged_limits = [&]() {
+    for (size_t j = 0; j < 6; ++j) {
+      const auto & actual = engine_.get_joint_limits()[j];
+      EXPECT_DOUBLE_EQ(actual.min_pos, saved_limits[j].min_pos);
+      EXPECT_DOUBLE_EQ(actual.max_pos, saved_limits[j].max_pos);
+      EXPECT_DOUBLE_EQ(actual.max_vel, saved_limits[j].max_vel);
+      EXPECT_DOUBLE_EQ(actual.max_acc, saved_limits[j].max_acc);
+      EXPECT_DOUBLE_EQ(actual.max_jerk, saved_limits[j].max_jerk);
+    }
+    EXPECT_DOUBLE_EQ(engine_.get_cartesian_limits().max_trans_vel, saved_cart.max_trans_vel);
+    EXPECT_DOUBLE_EQ(engine_.get_cartesian_limits().max_trans_acc, saved_cart.max_trans_acc);
+    EXPECT_DOUBLE_EQ(engine_.get_cartesian_limits().max_rot_vel, saved_cart.max_rot_vel);
+    EXPECT_DOUBLE_EQ(engine_.get_cartesian_limits().max_rot_acc, saved_cart.max_rot_acc);
+    EXPECT_DOUBLE_EQ(engine_.get_singularity_threshold(), saved_sigma);
+  };
+  const std::string changed_joints = std::regex_replace(
+    limits_yaml, std::regex("max_vel:[^\\n]*"), "max_vel: 123.0");
+  ASSERT_NE(changed_joints, limits_yaml);
+  for (const char * key : {"max_trans_vel", "max_trans_acc", "max_rot_vel", "max_rot_acc"}) {
+    for (const char * invalid : {".inf", "-.inf", ".nan", "0.0"}) {
+      const std::string replacement = std::string(key) + ": " + invalid;
+      temporary.write(std::regex_replace(changed_joints,
+        std::regex(std::string(key) + ":[^\\n]*"), replacement));
+      EXPECT_FALSE(engine_.load_limits(temporary.path)) << key << "=" << invalid;
+      unchanged_limits();
+    }
+  }
+  temporary.write(std::regex_replace(changed_joints,
+    std::regex("singularity_threshold:[^\\n]*"), "singularity_threshold: .nan"));
+  EXPECT_FALSE(engine_.load_limits(temporary.path));
+  unchanged_limits();
+
+  // Invalid ground dimensions and a late invalid weight cannot change the collision world.
+  for (const char * invalid_ik : {
+      "ground_plane: {size: [], position: []}\nik_weights: [1,1,1,1,1,1]\n",
+      "ground_plane: {size: [3,3,3], position: [0,0,0]}\nik_weights: [9,8,7,6,5,0]\n"}) {
+    temporary.write(invalid_ik);
+    EXPECT_FALSE(engine_.load_ik_config(temporary.path));
+    ASSERT_TRUE(engine_.init_robot_model(desc_ + "/urdf/lite6_arm.urdf", kin_ + "/config/lite6.srdf"));
+    EXPECT_FALSE(engine_.check_collision(q_ready));
+  }
+
+  // Missing required frames fail cleanly and preserve the last valid model.
+  const Eigen::Matrix4d before_bad_model = engine_.forward_pose(q_ready);
+  const std::string renamed_base = std::regex_replace(
+    read_text(desc_ + "/urdf/lite6_arm.urdf"), std::regex("link_base"), "renamed_base");
+  ASSERT_NE(renamed_base.find("renamed_base"), std::string::npos);
+  temporary.write(renamed_base);
+  EXPECT_FALSE(engine_.init_robot_model(temporary.path, kin_ + "/config/lite6.srdf"));
+  EXPECT_LT((engine_.forward_pose(q_ready) - before_bad_model).norm(), 1e-12);
+  EXPECT_FALSE(engine_.check_collision(q_ready));
 
   // Negative config-loader tests on a fresh KinematicsEngine.
   {

@@ -339,8 +339,6 @@ TEST(HardwarePhysicsTest, MuJoCoGripperDriveFaultsQueueAndPhysicalGrasp)
   }
 
   // A) Invalid commands & out-of-bounds/non-finite force overrides must be rejected.
-  //    Note: Negative finite overrides (< 0.0) are currently rejected by gripper_control.cpp:145
-  //    despite GripperCommand.srv's "<= 0.0" comment (deferred production fix).
   {
     auto r_zero_cmd = send_cmd(0);
     ASSERT_NE(r_zero_cmd, nullptr);
@@ -373,6 +371,14 @@ TEST(HardwarePhysicsTest, MuJoCoGripperDriveFaultsQueueAndPhysicalGrasp)
     auto r_inf = send_cmd(GripperCmd::Request::CLOSE, std::numeric_limits<double>::infinity());
     ASSERT_NE(r_inf, nullptr);
     EXPECT_FALSE(r_inf->accepted);
+  }
+
+  // Every finite nonpositive override selects the configured default force.
+  for (double value : {-1.0, -std::numeric_limits<double>::max(), 0.0}) {
+    auto response = send_cmd(GripperCmd::Request::OPEN, value);
+    ASSERT_TRUE(response && response->accepted);
+    advance_sim(0.02);
+    EXPECT_NEAR(get_state().max_force, 10.0, 1e-6);
   }
 
   // B) Free-air CLOSE with 8.0 N override -> settles to CLOSED with exact fields.

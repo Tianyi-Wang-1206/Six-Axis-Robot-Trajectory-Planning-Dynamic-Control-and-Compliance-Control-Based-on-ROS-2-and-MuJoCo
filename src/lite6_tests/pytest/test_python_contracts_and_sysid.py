@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import struct
+import types
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -185,6 +186,41 @@ def test_python_shm_bridge_abi_and_freshness(monkeypatch):
         corrupt_sysid.write_bytes(struct.pack("<IIQII", 0xCAFEBABE, 1, 64, 2, 0) + b"\x00" * 40)
         with pytest.raises(RuntimeError, match="Incompatible"):
             shm_client.SysIdShmReader()
+
+        # Exercise the public reader against native-style buffer writes: returned snapshots
+        # must survive subsequent reads and caller mutation without aliasing another result.
+        counter = 0
+
+        def write_next_state(handle, pod_pointer, sequence_pointer):
+            nonlocal counter
+            counter += 1
+            pod = ctypes.cast(pod_pointer, ctypes.POINTER(shm_client.JointStatePod)).contents
+            pod.position[0] = float(counter)
+            pod.valid = 1
+            ctypes.cast(sequence_pointer, ctypes.POINTER(ctypes.c_uint64)).contents.value = counter
+            return 1
+
+        fake_bridge = types.SimpleNamespace(
+            lite6_shm_read_joint_state=write_next_state,
+            lite6_shm_state_close=lambda handle: None)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(shm_client, "_LIB", fake_bridge)
+            snapshots = object.__new__(shm_client.StateShmReader)
+            snapshots._handle = 1
+            snapshots._pod = shm_client.JointStatePod()
+            snapshots._seq = ctypes.c_uint64()
+            try:
+                first, first_seq = snapshots.read_joint_state()
+                second, second_seq = snapshots.read_joint_state()
+                assert first is not second
+                assert (first_seq, second_seq) == (1, 2)
+                assert first.position[0] == 1.0 and second.position[0] == 2.0
+                first.position[0] = 99.0
+                third, third_seq = snapshots.read_joint_state()
+                assert third_seq == 3 and third.position[0] == 3.0
+                assert first.position[0] == 99.0 and second.position[0] == 2.0
+            finally:
+                snapshots.close()
     finally:
         _unlink_all()
 
@@ -262,6 +298,15 @@ def test_teaching_recording_edge_cases_and_schema():
         rec.start()
         rec.observe(bad_stamp, bad_q)
         assert not rec.active
+        assert "invalid" in rec.note.lower()
+
+    # Reject malformed widths before accepting an origin or exporting a partial sample.
+    for malformed in ([], q[:5], q + [0.7]):
+        rec.samples.clear()
+        rec.start()
+        rec.observe(1.0, malformed)
+        assert not rec.active and rec.samples == []
+        assert rec.origin is None and rec.last_stamp is None
         assert "invalid" in rec.note.lower()
 
     # 60,000-sample cap cleanly terminates recording on sample #60000.
