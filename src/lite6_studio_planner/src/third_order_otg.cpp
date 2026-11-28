@@ -3103,6 +3103,14 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
   if (N == 0 || input.target.size() != N || input.limits.size() != N) {
     return res;
   }
+  if (std::isnan(input.max_duration) || input.max_duration < 0.0 ||
+      (input.exact_duration && (!std::isfinite(*input.exact_duration) || *input.exact_duration < 0.0)) ||
+      (input.minimum_duration && (!std::isfinite(*input.minimum_duration) || *input.minimum_duration < 0.0)) ||
+      (input.exact_duration && input.minimum_duration &&
+       *input.exact_duration < *input.minimum_duration - kTimeTol))
+  {
+    return res;
+  }
 
   res.independent_min_durations.assign(N, 0.0);
   res.profiles.resize(N);
@@ -3128,7 +3136,25 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
       res.independent_min_durations[j] = res.profiles[j].duration;
       T_max = std::max(T_max, res.profiles[j].duration);
     }
-    if (input.synchronization == Synchronization::NONE) {
+    if (input.synchronization == Synchronization::NONE && !input.exact_duration) {
+      // NONE retains independent profiles, but duration bounds still apply to every axis.
+      if (T_max > input.max_duration + kTimeTol) {
+        res.next_feasible_duration = T_max;
+        return res;
+      }
+      for (size_t j = 0; j < N; ++j) {
+        const double T_axis = quantize_up(std::max(
+          res.independent_min_durations[j], input.minimum_duration.value_or(0.0)));
+        if (T_axis > input.max_duration + kTimeTol ||
+            !solve_axis_velocity_at_duration(
+              input.current[j], input.target[j].v, input.target[j].a,
+              input.limits[j], T_axis, res.profiles[j]))
+        {
+          res.failed_dof = static_cast<int>(j);
+          return res;
+        }
+        T_max = std::max(T_max, T_axis);
+      }
       res.ok = true;
       res.status = SolveStatus::OK;
       res.duration = T_max;

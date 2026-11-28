@@ -6,6 +6,8 @@ log/
 
 # Python caches
 __pycache__/
+.pytest_cache/
+test_artifacts/
 *.pyc
 *.pyo
 *.pyd

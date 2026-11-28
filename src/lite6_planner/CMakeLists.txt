@@ -59,4 +59,24 @@ ament_export_dependencies(rclcpp rclcpp_action std_msgs
   trajectory_msgs control_msgs ament_index_cpp lite6_interfaces
   lite6_kinematics lite6_studio_planner)
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_debugging_supervisor
+    test/test_supervisor.cpp
+    src/supervisor.cpp
+    src/motion_planner.cpp
+    TIMEOUT 120
+  )
+  if(TARGET test_debugging_supervisor)
+    target_include_directories(test_debugging_supervisor PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+    ament_target_dependencies(test_debugging_supervisor
+      rclcpp rclcpp_action std_msgs trajectory_msgs
+      control_msgs ament_index_cpp lite6_interfaces
+      lite6_kinematics lite6_studio_planner)
+    target_link_libraries(test_debugging_supervisor pinocchio::pinocchio)
+  endif()
+endif()
+
 ament_package()

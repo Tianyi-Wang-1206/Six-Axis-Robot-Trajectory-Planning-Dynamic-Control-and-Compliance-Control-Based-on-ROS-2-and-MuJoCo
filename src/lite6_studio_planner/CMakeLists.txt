@@ -120,4 +120,21 @@ install(TARGETS lite6_studio_planner_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_studio_supervisor
+    test/test_studio_supervisor.cpp
+    src/studio_supervisor.cpp
+    TIMEOUT 120
+  )
+  if(TARGET test_studio_supervisor)
+    target_include_directories(test_studio_supervisor PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+    ament_target_dependencies(test_studio_supervisor
+      rclcpp lite6_interfaces
+    )
+  endif()
+endif()
+
 ament_package()

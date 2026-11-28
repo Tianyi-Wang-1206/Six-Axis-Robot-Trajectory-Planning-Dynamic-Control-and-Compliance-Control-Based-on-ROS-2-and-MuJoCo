@@ -1,0 +1,48 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>lite6_tests</name>
+  <version>0.1.0</version>
+  <description>Commercial-grade multi-tier V&amp;V test suite (C++ GTest, Python pytest, headless HMI checks, and live MuJoCo HIL tests) for the six-axis robot simulation and control stack.</description>
+  <maintainer email="developer@robot.local">developer</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>rclcpp</test_depend>
+  <test_depend>rclcpp_action</test_depend>
+  <test_depend>rclcpp_lifecycle</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>rosidl_runtime_py</test_depend>
+  <test_depend>ament_index_cpp</test_depend>
+  <test_depend>ament_index_python</test_depend>
+  <test_depend>control_msgs</test_depend>
+  <test_depend>controller_interface</test_depend>
+  <test_depend>diagnostic_msgs</test_depend>
+  <test_depend>hardware_interface</test_depend>
+  <test_depend>trajectory_msgs</test_depend>
+  <test_depend>lite6_interfaces</test_depend>
+  <test_depend>lite6_description</test_depend>
+  <test_depend>lite6_kinematics</test_depend>
+  <test_depend>lite6_hardware</test_depend>
+  <test_depend>lite6_controllers</test_depend>
+  <test_depend>lite6_planner</test_depend>
+  <test_depend>lite6_studio_planner</test_depend>
+  <test_depend>lite6_bringup</test_depend>
+  <test_depend>lite6_hmi</test_depend>
+  <test_depend>lite6_studio_hmi</test_depend>
+  <test_depend>pinocchio</test_depend>
+  <test_depend>coal</test_depend>
+  <test_depend>eigen</test_depend>
+  <test_depend>python3-pytest</test_depend>
+  <test_depend>python3-numpy</test_depend>
+  <test_depend>python3-scipy</test_depend>
+  <test_depend>python3-yaml</test_depend>
+  <test_depend>python3-pyqt5</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
