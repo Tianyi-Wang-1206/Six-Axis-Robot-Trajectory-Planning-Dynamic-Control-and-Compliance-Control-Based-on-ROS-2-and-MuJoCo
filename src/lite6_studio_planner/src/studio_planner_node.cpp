@@ -1,4 +1,5 @@
 #include "lite6_kinematics/kinematics_engine.hpp"
+#include "lite6_studio_planner/execution_tracking.hpp"
 #include "lite6_studio_planner/program_compiler.hpp"
 #include "lite6_studio_planner/studio_supervisor.hpp"
 
@@ -473,10 +474,17 @@ private:
 
   void on_controller_status(const ControllerStatus & msg)
   {
-    if (msg.trajectory_start.sec != 0 || msg.trajectory_start.nanosec != 0) {
+    {
       std::lock_guard<std::mutex> lock(traj_status_mutex_);
-      last_traj_id_ = msg.trajectory_id;
-      last_traj_start_ = msg.trajectory_start;
+      if (msg.trajectory_start.sec != 0 || msg.trajectory_start.nanosec != 0) {
+        last_traj_id_ = msg.trajectory_id;
+        last_traj_start_ = msg.trajectory_start;
+      }
+      if (msg.finished_trajectory_id != std::array<uint8_t, 16>{}) {
+        last_finished_traj_ = FinishedRigidGoal{
+          msg.finished_trajectory_id, msg.finished_trajectory_on_splice_tail,
+          msg.finished_trajectory_splice_switch_time};
+      }
     }
     const auto effects = supervisor_->observe_controller(msg);
     apply_effects(effects);
@@ -796,8 +804,42 @@ private:
     paused_sample_idx_ = 0;
     paused_remaining_wait_sec_ = -1.0;
     paused_block_snapshot_.reset();
+    paused_progress_base_.reset();
+    exec_block_progress_ = 0.0;
     post_impedance_offset_active_ = false;
   }
+
+  // Progress of the block being executed as a fraction of its base timeline. Remainders and
+  // stop tails are mapped back onto that timeline, and the floor keeps PAUSE/RESUME/STEP from
+  // reporting backward motion within a block; the cursor carries it between sessions.
+  class BlockProgress
+  {
+  public:
+    BlockProgress(std::shared_ptr<const ExecutionBlock> base, double floor)
+    : map_(std::move(base)),
+      floor_(std::isfinite(floor) ? std::clamp(floor, 0.0, 1.0) : 0.0)
+    {}
+    const BlockProgressMap & map() const {return map_;}
+    // Records a progress observation and returns the fraction to report.
+    double advance(double fraction)
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (std::isfinite(fraction)) {
+        floor_ = std::max(floor_, std::clamp(fraction, 0.0, 1.0));
+      }
+      return floor_;
+    }
+    double value() const
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return floor_;
+    }
+
+  private:
+    BlockProgressMap map_;
+    mutable std::mutex mutex_;
+    double floor_ = 0.0;
+  };
 
   template <typename ActionT>
   ActionOutcome run_controller_action(
@@ -1221,6 +1263,9 @@ private:
     double resume_wait_sec = -1.0;
     bool post_imp_offset = false;
     std::shared_ptr<const ExecutionBlock> paused_blk;
+    // Base timeline and progress already reported for the block under the cursor.
+    std::shared_ptr<const ExecutionBlock> carried_base;
+    double carried_progress = 0.0;
 
     {
       std::lock_guard<std::mutex> lock(exec_mutex_);
@@ -1231,6 +1276,8 @@ private:
       resume_wait_sec = paused_remaining_wait_sec_;
       post_imp_offset = post_impedance_offset_active_;
       paused_blk = paused_block_snapshot_;
+      carried_base = paused_progress_base_;
+      carried_progress = exec_block_progress_;
     }
 
     if (!prog || prog->blocks.empty()) {
@@ -1257,6 +1304,29 @@ private:
       return !rclcpp::ok() || worker_exit_.load(std::memory_order_acquire) ||
              !supervisor_->can_dispatch(session, true);
     };
+    // A pause that settles before the next goal moves keeps the cursor, its mid-block state
+    // and the progress already reported for this block.
+    auto settle_pause_before_dispatch = [&](const ExecutionBlock & ref_blk) {
+      SourceLocation loc = ref_blk.loc;
+      if (resume_mid && paused_blk && pause_sample < paused_blk->sample_locations.size()) {
+        loc = paused_blk->sample_locations[pause_sample];
+      }
+      std::lock_guard<std::mutex> lock(exec_mutex_);
+      if (supervisor_->stop_requested(session)) {
+        reset_exec_cursor_unlocked();
+      } else {
+        exec_block_idx_ = block_idx;
+        paused_mid_block_ = resume_mid;
+        paused_sample_idx_ = pause_sample;
+        paused_remaining_wait_sec_ = resume_wait_sec;
+        paused_block_snapshot_ = resume_mid ? paused_blk : nullptr;
+        paused_progress_base_ = resume_mid ? carried_base : nullptr;
+        exec_block_progress_ = carried_progress;
+      }
+      supervisor_->on_pause_settled(
+        session, loc.line, loc.statement_index, static_cast<int32_t>(block_idx),
+        100.0 * carried_progress, calc_total_pct(block_idx, carried_progress));
+    };
     auto handle_pre_dispatch_interrupt = [&](const ExecutionBlock & ref_blk) -> bool {
       if (!rclcpp::ok() || worker_exit_.load(std::memory_order_acquire) ||
           session != supervisor_->active_session())
@@ -1273,19 +1343,7 @@ private:
       }
       if (supervisor_->pause_requested(session)) {
         if (ensure_normal_or_fault(session, -38)) {
-          std::lock_guard<std::mutex> lock(exec_mutex_);
-          if (supervisor_->stop_requested(session)) {
-            reset_exec_cursor_unlocked();
-          } else {
-            exec_block_idx_ = block_idx;
-            paused_mid_block_ = resume_mid;
-            paused_sample_idx_ = pause_sample;
-            paused_remaining_wait_sec_ = resume_wait_sec;
-            paused_block_snapshot_ = resume_mid ? paused_blk : nullptr;
-          }
-          supervisor_->on_pause_settled(
-            session, ref_blk.loc.line, ref_blk.loc.statement_index,
-            static_cast<int32_t>(block_idx), 0.0, calc_total_pct(block_idx, 0.0));
+          settle_pause_before_dispatch(ref_blk);
         }
         return true;
       }
@@ -1309,27 +1367,16 @@ private:
         if (!ensure_normal_or_fault(session, -38)) {
           return;
         }
-        const auto & ref_blk = resume_mid ? *paused_blk : prog->blocks[block_idx];
-        std::lock_guard<std::mutex> lock(exec_mutex_);
-        if (supervisor_->stop_requested(session)) {
-          reset_exec_cursor_unlocked();
-        } else {
-          exec_block_idx_ = block_idx;
-          paused_mid_block_ = resume_mid;
-          paused_sample_idx_ = pause_sample;
-          paused_remaining_wait_sec_ = resume_wait_sec;
-          if (resume_mid) {
-            paused_block_snapshot_ = paused_blk;
-          }
-        }
-        supervisor_->on_pause_settled(
-          session, ref_blk.loc.line, ref_blk.loc.statement_index,
-          static_cast<int32_t>(block_idx), 0.0, calc_total_pct(block_idx, 0.0));
+        settle_pause_before_dispatch(resume_mid ? *paused_blk : prog->blocks[block_idx]);
         return;
       }
 
-      auto block_ptr = std::shared_ptr<const ExecutionBlock>(prog, &prog->blocks[block_idx]);
+      const auto compiled_blk = std::shared_ptr<const ExecutionBlock>(prog, &prog->blocks[block_idx]);
+      auto block_ptr = compiled_blk;
       bool used_mid_block_replan = false;
+      // Base timeline for this block's progress; a resumed wait records its elapsed share.
+      std::shared_ptr<const ExecutionBlock> progress_base;
+      double wait_offset_sec = 0.0;
       if (resume_mid && paused_blk->type != ExecutionBlockType::WAIT_CMD) {
         std::array<double, 6> q_actual{};
         double max_dq = 0.0;
@@ -1354,12 +1401,16 @@ private:
           apply_effects(eff);
           return;
         }
+        // The remainder follows the paused block's path, whose parameter is that of the base.
+        progress_base = carried_base ? carried_base : paused_blk;
         block_ptr = std::move(replanned);
         used_mid_block_replan = true;
         resume_mid = false;
         pause_sample = 0;
       } else {
         if (resume_mid && block_ptr->type == ExecutionBlockType::WAIT_CMD && resume_wait_sec >= 0.0) {
+          wait_offset_sec = std::max(0.0, block_ptr->wait_cmd.duration_sec - resume_wait_sec);
+          progress_base = compiled_blk;
           auto remaining = std::make_shared<ExecutionBlock>(*block_ptr);
           remaining->duration_sec = resume_wait_sec;
           remaining->wait_cmd.duration_sec = resume_wait_sec;
@@ -1463,7 +1514,8 @@ private:
 
           supervisor_->update_execution_progress(
             session, block_ptr->loc.line, block_ptr->loc.statement_index,
-            static_cast<int32_t>(block_idx), 0.0, calc_total_pct(block_idx, 0.0));
+            static_cast<int32_t>(block_idx), 100.0 * carried_progress,
+            calc_total_pct(block_idx, carried_progress));
 
           const double bridge_dur =
             bridge_traj.points.back().time_from_start.sec +
@@ -1491,10 +1543,13 @@ private:
               paused_mid_block_ = false;
               paused_sample_idx_ = 0;
               paused_block_snapshot_.reset();
+              paused_progress_base_.reset();
+              exec_block_progress_ = carried_progress;
             }
             supervisor_->on_pause_settled(
               session, block_ptr->loc.line, block_ptr->loc.statement_index,
-              static_cast<int32_t>(block_idx), 0.0, calc_total_pct(block_idx, 0.0));
+              static_cast<int32_t>(block_idx), 100.0 * carried_progress,
+              calc_total_pct(block_idx, carried_progress));
             return;
           }
           if (outcome == ActionOutcome::FAULT) {
@@ -1504,26 +1559,34 @@ private:
         }
       }
 
-      // Dispatch actual execution block
+      // Dispatch actual execution block. A fresh block (possibly replanned from the actual
+      // start pose) is its own base timeline.
+      BlockProgress progress(progress_base ? progress_base : block_ptr, carried_progress);
       if (block_ptr->type == ExecutionBlockType::RIGID_TRAJECTORY) {
-        if (!execute_rigid_block(session, block_ptr, block_idx, calc_total_pct)) {
+        if (!execute_rigid_block(
+              session, block_ptr, block_idx, calc_total_pct, progress, used_mid_block_replan))
+        {
           return;
         }
       } else if (block_ptr->type == ExecutionBlockType::IMPEDANCE_TRAJECTORY) {
-        if (!execute_impedance_block(session, block_ptr, block_idx, calc_total_pct)) {
+        if (!execute_impedance_block(
+              session, block_ptr, block_idx, calc_total_pct, progress, used_mid_block_replan))
+        {
           return;
         }
         post_imp_offset = true;
       } else if (block_ptr->type == ExecutionBlockType::GRIPPER_CMD) {
-        if (!execute_gripper_block(session, *block_ptr, block_idx, calc_total_pct)) {
+        if (!execute_gripper_block(session, *block_ptr, block_idx, calc_total_pct, progress)) {
           return;
         }
       } else if (block_ptr->type == ExecutionBlockType::WAIT_CMD) {
-        if (!execute_wait_block(session, block_ptr, block_idx, calc_total_pct)) {
+        if (!execute_wait_block(
+              session, block_ptr, block_idx, calc_total_pct, progress, wait_offset_sec))
+        {
           return;
         }
       } else if (block_ptr->type == ExecutionBlockType::PAYLOAD_CMD) {
-        if (!execute_payload_block(session, *block_ptr, block_idx, calc_total_pct)) {
+        if (!execute_payload_block(session, *block_ptr, block_idx, calc_total_pct, progress)) {
           return;
         }
       }
@@ -1533,12 +1596,16 @@ private:
         return;
       }
       ++block_idx;
+      carried_base.reset();
+      carried_progress = 0.0;
       {
         std::lock_guard<std::mutex> lock(exec_mutex_);
         exec_block_idx_ = block_idx;
         paused_mid_block_ = false;
         paused_sample_idx_ = 0;
         paused_remaining_wait_sec_ = -1.0;
+        paused_progress_base_.reset();
+        exec_block_progress_ = 0.0;
         post_impedance_offset_active_ = post_imp_offset;
       }
 
@@ -1660,18 +1727,30 @@ private:
     std::optional<size_t> unconfirmed_end_sample;
     std::optional<rclcpp::Client<SpliceJointTrajectory>::FutureAndRequestId>
       unconfirmed_response_future;
+    // Correlation keys of the submitted splice request.
+    rclcpp_action::GoalUUID parent_goal_id{};
+    builtin_interfaces::msg::Duration switch_time;
+    // While a stop tail may be running, feedback time (the parent timeline) is mapped through
+    // the block time each tail sample reproduces. Cleared once non-adoption is confirmed.
+    std::mutex tail_mutex;
+    bool tail_possible = false;
+    double tail_switch_time = 0.0;
+    std::vector<double> tail_source_times;
   };
 
   bool execute_rigid_block(
     uint64_t session,
     const std::shared_ptr<const ExecutionBlock> & block,
     size_t block_idx,
-    const std::function<double(size_t, double)> & calc_total_pct)
+    const std::function<double(size_t, double)> & calc_total_pct,
+    BlockProgress & progress,
+    bool block_is_remainder)
   {
     const auto & blk = *block;
     const size_t total_pts = blk.rigid_trajectory.points.size();
     std::atomic<size_t> last_sample{0};
     RigidFeedbackTiming fb_timing;
+    PauseSpliceState splice_state;
 
     FollowJointTrajectory::Goal goal;
     goal.trajectory = blk.rigid_trajectory;
@@ -1691,11 +1770,21 @@ private:
         fb_timing.stamp = rclcpp::Time(fb.header.stamp, RCL_ROS_TIME);
         fb_timing.valid = true;
       }
-      const size_t idx = std::min(
-        total_pts - 1, static_cast<size_t>(std::max<long long>(0LL, std::llround(t * 1000.0))));
+      // A retimed stop tail reaches the path point of an earlier block time than its own
+      // timestamp; until non-adoption is confirmed, assume the slower tail (never overstates).
+      double t_path = t;
+      {
+        std::lock_guard<std::mutex> lock(splice_state.tail_mutex);
+        if (splice_state.tail_possible) {
+          t_path = stop_tail_source_time(
+            splice_state.tail_source_times, splice_state.tail_switch_time, t);
+        }
+      }
+      const double sample =
+        std::clamp(t_path * 1000.0, 0.0, static_cast<double>(total_pts - 1));
+      const size_t idx = static_cast<size_t>(std::llround(sample));
       last_sample.store(idx);
-      const double frac =
-        (total_pts > 1) ? static_cast<double>(idx) / static_cast<double>(total_pts - 1) : 1.0;
+      const double frac = progress.advance(progress.map().at_sample(blk, sample));
       const auto & loc = idx < blk.sample_locations.size() ? blk.sample_locations[idx] : blk.loc;
       supervisor_->update_execution_progress(
         session, loc.line, loc.statement_index, static_cast<int32_t>(block_idx),
@@ -1703,7 +1792,6 @@ private:
     };
 
     // PAUSE: stop ON the programmed path by splicing a re-timed tail into the running goal.
-    PauseSpliceState splice_state;
     ScopeExit cleanup_splice_req{[this, &splice_state]() {
       if (splice_state.unconfirmed_response_future.has_value()) {
         splice_client_->remove_pending_request(*splice_state.unconfirmed_response_future);
@@ -1723,50 +1811,85 @@ private:
         // The goal settled at the end of the stop tail: a pause in the middle of the block.
         return handle_trajectory_outcome(
           session, block, block_idx, *splice_state.confirmed_end_sample, total_pts,
-          ActionOutcome::CANCELED, err, calc_total_pct, true);
+          ActionOutcome::CANCELED, err, calc_total_pct, true, progress, block_is_remainder);
       }
       if (splice_state.unconfirmed_end_sample.has_value()) {
-        // Resolve splice timeout / unknown-outcome race: if the splice was actually adopted by
-        // CTC RT, the parent goal settled at the stop tail rather than the programmed block end.
-        // Never silently skip the rest of the block.
-        bool adopted = false;
-        if (splice_state.unconfirmed_response_future.has_value()) {
-          if (splice_state.unconfirmed_response_future->future.wait_for(
-                std::chrono::milliseconds(100)) == std::future_status::ready)
-          {
-            const auto resp = splice_state.unconfirmed_response_future->future.get();
-            adopted = resp && resp->adopted;
-          } else {
-            splice_client_->remove_pending_request(*splice_state.unconfirmed_response_future);
-          }
-          splice_state.unconfirmed_response_future.reset();
-        }
-        if (!adopted) {
-          std::array<double, 6> q_actual{};
-          double max_dq = 0.0;
-          if (get_latest_joint_state(q_actual, max_dq)) {
-            double end_err = 0.0;
-            for (size_t i = 0; i < 6; ++i) {
-              end_err = std::max(end_err, std::abs(q_actual[i] - blk.end_joints[i]));
-            }
-            if (end_err > 0.01) {
-              adopted = true;
-            }
-          }
-        }
-        if (adopted) {
+        // The goal finished before the splice outcome was confirmed. Decide from explicit
+        // controller outcomes only, never from the stopped pose: a stop near a revisited
+        // final pose must not skip the rest of the block.
+        const auto decision = reconcile_unconfirmed_splice(session, splice_state);
+        if (decision == PauseSpliceOutcome::ADOPTED) {
           RCLCPP_WARN(
             get_logger(),
-            "Resolved late pause-splice adoption after parent completion; pausing mid-block");
+            "Pause-splice adoption confirmed after parent completion; pausing mid-block");
           return handle_trajectory_outcome(
             session, block, block_idx, *splice_state.unconfirmed_end_sample, total_pts,
-            ActionOutcome::CANCELED, err, calc_total_pct, true);
+            ActionOutcome::CANCELED, err, calc_total_pct, true, progress, block_is_remainder);
         }
+        if (decision == PauseSpliceOutcome::UNRESOLVED) {
+          if (session != supervisor_->active_session()) {
+            return false;
+          }
+          StudioSupervisor::Effects eff;
+          supervisor_->on_execution_fault(
+            session, -22,
+            "Pause splice outcome is unconfirmed: the trajectory goal finished, but neither the "
+            "splice response nor the controller's finished-goal record confirmed whether the "
+            "stop tail ran. Execution halted; check the arm pose, then RESET_FAULT",
+            false, eff);
+          apply_effects(eff);
+          return false;
+        }
+        RCLCPP_INFO(
+          get_logger(), "Pause splice confirmed not adopted; the block finished as programmed");
       }
     }
     return handle_trajectory_outcome(
       session, block, block_idx, last_sample.load(), total_pts, outcome, err, calc_total_pct,
-      goal_dispatched);
+      goal_dispatched, progress, block_is_remainder);
+  }
+
+  // Resolves a pause splice whose adoption was not confirmed before its parent goal finished,
+  // using the late service reply and the ControllerStatus record of the finished goal.
+  PauseSpliceOutcome reconcile_unconfirmed_splice(uint64_t session, PauseSpliceState & splice_state)
+  {
+    // Twice the controller-status staleness bound: a live controller publishes the record
+    // within one cycle of finishing the goal.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    std::optional<SpliceServiceReply> reply;
+    PauseSpliceOutcome outcome = PauseSpliceOutcome::UNRESOLVED;
+    while (true) {
+      if (splice_state.unconfirmed_response_future.has_value() &&
+          splice_state.unconfirmed_response_future->future.wait_for(std::chrono::seconds(0)) ==
+          std::future_status::ready)
+      {
+        const auto resp = splice_state.unconfirmed_response_future->future.get();
+        splice_state.unconfirmed_response_future.reset();
+        if (resp) {
+          reply = SpliceServiceReply{resp->adopted, resp->result_code};
+        }
+      }
+      std::optional<FinishedRigidGoal> finished;
+      {
+        std::lock_guard<std::mutex> lock(traj_status_mutex_);
+        finished = last_finished_traj_;
+      }
+      outcome = resolve_pause_splice_outcome(
+        reply, finished, splice_state.parent_goal_id, splice_state.switch_time);
+      const bool final_record = finished && finished->goal_id == splice_state.parent_goal_id;
+      if (outcome != PauseSpliceOutcome::UNRESOLVED || final_record ||
+          std::chrono::steady_clock::now() > deadline || !rclcpp::ok() ||
+          worker_exit_.load(std::memory_order_acquire) || session != supervisor_->active_session())
+      {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (splice_state.unconfirmed_response_future.has_value()) {
+      splice_client_->remove_pending_request(*splice_state.unconfirmed_response_future);
+      splice_state.unconfirmed_response_future.reset();
+    }
+    return outcome;
   }
 
   // Plans a stop-along-path tail for the running rigid goal and submits it through the
@@ -1812,8 +1935,9 @@ private:
     trajectory_msgs::msg::JointTrajectory tail;
     size_t end_sample = 0;
     std::string err;
+    std::vector<double> tail_source_times;
     const auto status = compiler_->plan_pause_splice(
-      blk, block_time_now() + kPauseSpliceLookaheadSec, tail, end_sample, err);
+      blk, block_time_now() + kPauseSpliceLookaheadSec, tail, end_sample, err, &tail_source_times);
     if (status == ProgramCompiler::PauseSpliceStatus::LET_FINISH) {
       return PauseHandling::LET_FINISH;
     }
@@ -1844,6 +1968,14 @@ private:
       // Record unconfirmed_end_sample before dispatching so a timeout race cannot silently skip
       // the remainder of the block if CTC RT adopts the splice before parent cancellation lands.
       out_splice.unconfirmed_end_sample = end_sample;
+      out_splice.parent_goal_id = goal_id;
+      out_splice.switch_time = req->switch_time;
+      {
+        std::lock_guard<std::mutex> tail_lock(out_splice.tail_mutex);
+        out_splice.tail_possible = true;
+        out_splice.tail_switch_time = t_switch;
+        out_splice.tail_source_times = std::move(tail_source_times);
+      }
       splice_future.emplace(splice_client_->async_send_request(req));
     }
     auto time_left = [&]() {
@@ -1857,7 +1989,7 @@ private:
     }
     const auto resp = splice_future->future.get();
     if (!resp) {
-      out_splice.unconfirmed_end_sample.reset();
+      // No outcome information: keep the splice unconfirmed for explicit reconciliation.
       RCLCPP_WARN(get_logger(), "Null response from /ctc_controller/splice_joint_trajectory");
       return PauseHandling::CANCEL;
     }
@@ -1867,7 +1999,7 @@ private:
       return PauseHandling::SPLICED;
     }
     if (resp->result_code == SpliceJointTrajectory::Response::RESULT_OUTCOME_UNKNOWN) {
-      // Outcome uncertain: keep unconfirmed_end_sample so parent completion reconciles end pose.
+      // Outcome uncertain: keep the splice unconfirmed for explicit reconciliation.
       RCLCPP_WARN(
         get_logger(),
         "Pause splice outcome unknown (%s); canceling parent goal and reconciling on completion",
@@ -1876,6 +2008,10 @@ private:
     }
     // RESULT_RT_TIMEOUT and RESULT_REJECTED_* guarantee the splice was NOT adopted.
     out_splice.unconfirmed_end_sample.reset();
+    {
+      std::lock_guard<std::mutex> tail_lock(out_splice.tail_mutex);
+      out_splice.tail_possible = false;
+    }
     RCLCPP_WARN(
       get_logger(),
       "Pause splice was not adopted (code=%u: %s); canceling instead",
@@ -1887,7 +2023,9 @@ private:
     uint64_t session,
     const std::shared_ptr<const ExecutionBlock> & block,
     size_t block_idx,
-    const std::function<double(size_t, double)> & calc_total_pct)
+    const std::function<double(size_t, double)> & calc_total_pct,
+    BlockProgress & progress,
+    bool block_is_remainder)
   {
     const auto & blk = *block;
     // Confirm settling below the planner bound so the CTC entry speed guard passes cleanly.
@@ -1897,7 +2035,7 @@ private:
         session, block, block_idx, 0, blk.impedance_goal.points.size(),
         session != supervisor_->active_session() ?
         ActionOutcome::SESSION_SUPERSEDED : ActionOutcome::CANCELED,
-        "", calc_total_pct, false);
+        "", calc_total_pct, false, progress, block_is_remainder);
     }
     if (settle == SettleOutcome::TIMED_OUT) {
       StudioSupervisor::Effects eff;
@@ -1918,7 +2056,7 @@ private:
       const size_t idx = std::min(total_pts - 1, static_cast<size_t>(fb.current_sample));
       last_sample.store(idx);
       const double frac =
-        (total_pts > 1) ? static_cast<double>(idx) / static_cast<double>(total_pts - 1) : 1.0;
+        progress.advance(progress.map().at_sample(blk, static_cast<double>(idx)));
       const auto & loc = idx < blk.sample_locations.size() ? blk.sample_locations[idx] : blk.loc;
       supervisor_->update_execution_progress(
         session, loc.line, loc.statement_index, static_cast<int32_t>(block_idx),
@@ -1936,9 +2074,11 @@ private:
     supervisor_->clear_impedance_errors();
     return handle_trajectory_outcome(
       session, block, block_idx, last_sample.load(), total_pts, outcome, err, calc_total_pct,
-      goal_dispatched);
+      goal_dispatched, progress, block_is_remainder);
   }
 
+  // mid_block: the goal moved, so the arm may be anywhere on `block`. A remainder that never
+  // moved still pauses mid-block, at its own first sample (where the arm already is).
   bool handle_trajectory_outcome(
     uint64_t session,
     const std::shared_ptr<const ExecutionBlock> & block,
@@ -1948,7 +2088,9 @@ private:
     ActionOutcome outcome,
     const std::string & err,
     const std::function<double(size_t, double)> & calc_total_pct,
-    bool mid_block = true)
+    bool mid_block,
+    BlockProgress & progress,
+    bool block_is_remainder)
   {
     const auto & blk = *block;
     if (outcome == ActionOutcome::SESSION_SUPERSEDED) {
@@ -1970,11 +2112,13 @@ private:
       if (!ensure_normal_or_fault(session, -38)) {
         return false;
       }
+      const bool keep_mid = mid_block || block_is_remainder;
       const size_t safe_idx = (mid_block && total_pts > 0) ?
         std::min(sample_idx, total_pts - 1) : 0;
-      const double frac = (mid_block && total_pts > 1) ?
-        static_cast<double>(safe_idx) / static_cast<double>(total_pts - 1) : 0.0;
-      const auto & loc = (mid_block && safe_idx < blk.sample_locations.size()) ?
+      // Progress of the stopping point on the base timeline; never below what was reported.
+      const double frac = progress.advance(
+        keep_mid ? progress.map().at_sample(blk, static_cast<double>(safe_idx)) : 0.0);
+      const auto & loc = (keep_mid && safe_idx < blk.sample_locations.size()) ?
         blk.sample_locations[safe_idx] : blk.loc;
       {
         std::lock_guard<std::mutex> lock(exec_mutex_);
@@ -1982,10 +2126,12 @@ private:
           reset_exec_cursor_unlocked();
         } else {
           exec_block_idx_ = block_idx;
-          paused_mid_block_ = mid_block;
+          paused_mid_block_ = keep_mid;
           paused_sample_idx_ = safe_idx;
-          paused_block_snapshot_ = mid_block ? block : nullptr;
-          if (mid_block && blk.type == ExecutionBlockType::IMPEDANCE_TRAJECTORY) {
+          paused_block_snapshot_ = keep_mid ? block : nullptr;
+          paused_progress_base_ = keep_mid ? progress.map().base() : nullptr;
+          exec_block_progress_ = frac;
+          if (keep_mid && blk.type == ExecutionBlockType::IMPEDANCE_TRAJECTORY) {
             post_impedance_offset_active_ = true;
           }
         }
@@ -2003,7 +2149,8 @@ private:
     uint64_t session,
     const ExecutionBlock & blk,
     size_t block_idx,
-    const std::function<double(size_t, double)> & calc_total_pct)
+    const std::function<double(size_t, double)> & calc_total_pct,
+    BlockProgress & progress)
   {
     // PAUSE is not honored inside a gripper block; let the command handler say so.
     gripper_active_timeout_sec_.store(
@@ -2013,9 +2160,10 @@ private:
       gripper_block_active_.store(false, std::memory_order_release);
       gripper_active_timeout_sec_.store(0.0, std::memory_order_release);
     }};
+    const double started = progress.advance(0.1);
     supervisor_->update_execution_progress(
       session, blk.loc.line, blk.loc.statement_index,
-      static_cast<int32_t>(block_idx), 10.0, calc_total_pct(block_idx, 0.1));
+      static_cast<int32_t>(block_idx), 100.0 * started, calc_total_pct(block_idx, started));
 
     const auto wait_srv_start = std::chrono::steady_clock::now();
     while (!gripper_client_->service_is_ready()) {
@@ -2165,6 +2313,7 @@ private:
           (blk.gripper_cmd.action == GripperActionType::STOP &&
            gs.last_cmd_result == GripperState::CMD_RES_STOPPED);
         if (done) {
+          progress.advance(1.0);
           supervisor_->update_execution_progress(
             session, blk.loc.line, blk.loc.statement_index,
             static_cast<int32_t>(block_idx), 100.0, calc_total_pct(block_idx, 1.0));
@@ -2184,19 +2333,30 @@ private:
     return false;
   }
 
+  // `block` may be the remaining part of a paused wait; elapsed_before_sec of the base wait
+  // already passed before it started.
   bool execute_wait_block(
     uint64_t session,
     const std::shared_ptr<const ExecutionBlock> & block,
     size_t block_idx,
-    const std::function<double(size_t, double)> & calc_total_pct)
+    const std::function<double(size_t, double)> & calc_total_pct,
+    BlockProgress & progress,
+    double elapsed_before_sec)
   {
     const auto & blk = *block;
     const double dur = std::max(0.0, blk.wait_cmd.duration_sec);
+    const auto & base = progress.map().base();
+    const double base_dur = base ? std::max(0.0, base->wait_cmd.duration_sec) : dur;
+    auto base_fraction = [&](double elapsed) {
+      return base_dur > 1e-6 ?
+        std::clamp((elapsed_before_sec + elapsed) / base_dur, 0.0, 1.0) : 1.0;
+    };
     const auto start_tp = std::chrono::steady_clock::now();
     while (rclcpp::ok() && session == supervisor_->active_session()) {
       const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
       if (elapsed >= dur) {
+        progress.advance(1.0);
         supervisor_->update_execution_progress(
           session, blk.loc.line, blk.loc.statement_index,
           static_cast<int32_t>(block_idx), 100.0, calc_total_pct(block_idx, 1.0));
@@ -2216,7 +2376,7 @@ private:
           return false;
         }
         const double remaining = std::max(0.0, dur - elapsed);
-        const double frac = (dur > 1e-6) ? std::clamp(elapsed / dur, 0.0, 1.0) : 1.0;
+        const double frac = progress.advance(base_fraction(elapsed));
         {
           std::lock_guard<std::mutex> lock(exec_mutex_);
           if (supervisor_->stop_requested(session)) {
@@ -2226,6 +2386,8 @@ private:
             paused_mid_block_ = true;
             paused_remaining_wait_sec_ = remaining;
             paused_block_snapshot_ = block;
+            paused_progress_base_ = base;
+            exec_block_progress_ = frac;
           }
           supervisor_->on_pause_settled(
             session, blk.loc.line, blk.loc.statement_index,
@@ -2233,7 +2395,7 @@ private:
         }
         return false;
       }
-      const double frac = (dur > 1e-6) ? std::clamp(elapsed / dur, 0.0, 1.0) : 1.0;
+      const double frac = progress.advance(base_fraction(elapsed));
       supervisor_->update_execution_progress(
         session, blk.loc.line, blk.loc.statement_index,
         static_cast<int32_t>(block_idx), 100.0 * frac, calc_total_pct(block_idx, frac));
@@ -2246,11 +2408,14 @@ private:
     uint64_t session,
     const ExecutionBlock & blk,
     size_t block_idx,
-    const std::function<double(size_t, double)> & calc_total_pct)
+    const std::function<double(size_t, double)> & calc_total_pct,
+    BlockProgress & progress)
   {
+    // A pause before the command is sent restarts the block; its reported progress is kept.
+    const double started = progress.advance(0.2);
     supervisor_->update_execution_progress(
       session, blk.loc.line, blk.loc.statement_index,
-      static_cast<int32_t>(block_idx), 20.0, calc_total_pct(block_idx, 0.2));
+      static_cast<int32_t>(block_idx), 100.0 * started, calc_total_pct(block_idx, started));
 
     // Confirm settling below the planner bound so the controller's busy flag has cleared.
     const auto settle = wait_for_planner_settle(session, 2.0);
@@ -2269,9 +2434,12 @@ private:
             paused_mid_block_ = false;
             paused_sample_idx_ = 0;
             paused_block_snapshot_.reset();
+            paused_progress_base_.reset();
+            exec_block_progress_ = progress.value();
             supervisor_->on_pause_settled(
               session, blk.loc.line, blk.loc.statement_index,
-              static_cast<int32_t>(block_idx), 0.0, calc_total_pct(block_idx, 0.0));
+              static_cast<int32_t>(block_idx), 100.0 * progress.value(),
+              calc_total_pct(block_idx, progress.value()));
           }
         }
       }
@@ -2308,9 +2476,12 @@ private:
           paused_mid_block_ = false;
           paused_sample_idx_ = 0;
           paused_block_snapshot_.reset();
+          paused_progress_base_.reset();
+          exec_block_progress_ = progress.value();
           supervisor_->on_pause_settled(
             session, blk.loc.line, blk.loc.statement_index,
-            static_cast<int32_t>(block_idx), 0.0, calc_total_pct(block_idx, 0.0));
+            static_cast<int32_t>(block_idx), 100.0 * progress.value(),
+            calc_total_pct(block_idx, progress.value()));
         }
         return false;
       }
@@ -2360,9 +2531,12 @@ private:
           paused_mid_block_ = false;
           paused_sample_idx_ = 0;
           paused_block_snapshot_.reset();
+          paused_progress_base_.reset();
+          exec_block_progress_ = progress.value();
           supervisor_->on_pause_settled(
             session, blk.loc.line, blk.loc.statement_index,
-            static_cast<int32_t>(block_idx), 0.0, calc_total_pct(block_idx, 0.0));
+            static_cast<int32_t>(block_idx), 100.0 * progress.value(),
+            calc_total_pct(block_idx, progress.value()));
         }
       }
       return false;
@@ -2426,6 +2600,7 @@ private:
         RCLCPP_WARN(
           get_logger(),
           "Reconciled SetPayload RPC timeout via ControllerStatus telemetry");
+        progress.advance(1.0);
         supervisor_->update_execution_progress(
           session, blk.loc.line, blk.loc.statement_index,
           static_cast<int32_t>(block_idx), 100.0, calc_total_pct(block_idx, 1.0));
@@ -2456,6 +2631,7 @@ private:
           RCLCPP_WARN(
             get_logger(),
             "Reconciled SetPayload ACK_OUTCOME_UNKNOWN via ControllerStatus telemetry");
+          progress.advance(1.0);
           supervisor_->update_execution_progress(
             session, blk.loc.line, blk.loc.statement_index,
             static_cast<int32_t>(block_idx), 100.0, calc_total_pct(block_idx, 1.0));
@@ -2476,6 +2652,7 @@ private:
       return false;
     }
 
+    progress.advance(1.0);
     supervisor_->update_execution_progress(
       session, blk.loc.line, blk.loc.statement_index,
       static_cast<int32_t>(block_idx), 100.0, calc_total_pct(block_idx, 1.0));
@@ -2542,9 +2719,13 @@ private:
   std::mutex traj_status_mutex_;
   std::array<uint8_t, 16> last_traj_id_{};
   builtin_interfaces::msg::Time last_traj_start_;
+  std::optional<FinishedRigidGoal> last_finished_traj_;
   size_t paused_sample_idx_ = 0;
   double paused_remaining_wait_sec_ = -1.0;
   std::shared_ptr<const ExecutionBlock> paused_block_snapshot_;
+  // Base timeline of a mid-block pause, and the progress already reported for exec_block_idx_.
+  std::shared_ptr<const ExecutionBlock> paused_progress_base_;
+  double exec_block_progress_ = 0.0;
   bool post_impedance_offset_active_ = false;
 
   std::mutex worker_wake_mutex_;

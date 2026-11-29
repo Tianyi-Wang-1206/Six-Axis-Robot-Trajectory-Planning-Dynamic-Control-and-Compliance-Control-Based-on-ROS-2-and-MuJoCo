@@ -2018,6 +2018,9 @@ bool solve_axis_velocity_at_duration(
   const AxisState & s0, double vf, double af, const AxisLimits & lim,
   double T_target, AxisProfile & out_profile)
 {
+  if (!std::isfinite(T_target) || T_target < 0.0) {
+    return false;
+  }
   AxisProfile min_p;
   if (!solve_axis_velocity_min_time(s0, vf, af, lim, min_p)) {
     return false;
@@ -2029,65 +2032,98 @@ bool solve_axis_velocity_at_duration(
     out_profile = std::move(min_p);
     return true;
   }
-  // Exact 3-phase reduced-acceleration profile matching (v0, a0) -> (vf, af) in exact time T_target.
+  // Exact 3-phase profile at T_target: full-jerk ramp a0 -> a1, hold a1, full-jerk ramp
+  // a1 -> af, with the plateau a1 in [a_min, a_max]. The reached velocity change is
+  // continuous and nondecreasing in a1 (its derivative is the hold time) and spans every
+  // reachable change at T_target. Its velocity extrema are the endpoints and the zero
+  // crossings that a0 and af force on any profile, so it never violates a velocity bound
+  // that a feasible profile satisfies.
   const double j = lim.j_max;
   const double a0 = s0.a;
   const double dv = vf - s0.v;
-  // For an UP-HOLD-DOWN plateau a1, solve
-  // a1^2 - (j*T + a0 + af)*a1 + j*dv + (a0^2 + af^2)/2 = 0.
-  auto try_dir = [&](double j_sgn) -> bool {
-    const double jv = j_sgn * j;
-    const double B = -(jv * T_target + a0 + af);
-    const double C = jv * dv + 0.5 * (a0 * a0 + af * af);
-    RootList roots;
-    solve_quadratic(1.0, B, C, roots);
-    for (int i = 0; i < roots.n; ++i) {
-      const double a1 = roots.r[i];
-      if (a1 < lim.a_min - 1e-7 || a1 > lim.a_max + 1e-7) {
+  const double v_tol = 1e-6 * (1.0 + std::max(std::abs(lim.v_min), std::abs(lim.v_max)));
+
+  auto try_plateau = [&](double a1) -> bool {
+    if (!std::isfinite(a1) || a1 < lim.a_min - 1e-7 || a1 > lim.a_max + 1e-7) {
+      return false;
+    }
+    a1 = std::clamp(a1, lim.a_min, lim.a_max);
+    const double t0 = std::abs(a1 - a0) / j;
+    const double t2 = std::abs(af - a1) / j;
+    const double t1 = T_target - t0 - t2;
+    if (t1 < -1e-10) {
+      return false;
+    }
+    const std::array<double, 3> dts{{t0, std::max(0.0, t1), t2}};
+    const std::array<double, 3> jks{{a1 >= a0 ? j : -j, 0.0, af >= a1 ? j : -j}};
+    AxisProfile cand;
+    double q = s0.q, v = s0.v, a = s0.a;
+    if (v < lim.v_min - v_tol || v > lim.v_max + v_tol) {
+      return false;
+    }
+    for (size_t k = 0; k < 3; ++k) {
+      if (dts[k] <= 1e-13) {
         continue;
       }
-      const double t0 = (a1 - a0) / jv;
-      const double t2 = (a1 - af) / jv;
-      const double t1 = T_target - t0 - t2;
-      if (t0 >= -1e-10 && t1 >= -1e-10 && t2 >= -1e-10) {
-        AxisProfile cand;
-        double q = s0.q, v = s0.v, a = s0.a;
-        const std::array<double, 3> dts{{std::max(0.0, t0), std::max(0.0, t1), std::max(0.0, t2)}};
-        const std::array<double, 3> jks{{jv, 0.0, -jv}};
-        const double v_tol = 1e-6 * (1.0 + std::max(std::abs(lim.v_min), std::abs(lim.v_max)));
-        bool ok = (v >= lim.v_min - v_tol && v <= lim.v_max + v_tol);
-        for (size_t k = 0; k < 3 && ok; ++k) {
-          if (dts[k] > 1e-13) {
-            if (std::abs(jks[k]) > 1e-12) {
-              const double tau_ext = -a / jks[k];
-              if (tau_ext > 0.0 && tau_ext < dts[k]) {
-                const double v_ext = v + a * tau_ext + 0.5 * jks[k] * tau_ext * tau_ext;
-                if (v_ext < lim.v_min - v_tol || v_ext > lim.v_max + v_tol) {
-                  ok = false;
-                  break;
-                }
-              }
-            }
-            cand.append_phase(dts[k], q, v, a, jks[k]);
-            integrate_step(dts[k], q, v, a, jks[k], q, v, a);
-            if (v < lim.v_min - v_tol || v > lim.v_max + v_tol) {
-              ok = false;
-            }
+      if (std::abs(jks[k]) > 1e-12) {
+        const double tau_ext = -a / jks[k];
+        if (tau_ext > 0.0 && tau_ext < dts[k]) {
+          const double v_ext = v + a * tau_ext + 0.5 * jks[k] * tau_ext * tau_ext;
+          if (v_ext < lim.v_min - v_tol || v_ext > lim.v_max + v_tol) {
+            return false;
           }
         }
-        if (ok && std::abs(v - vf) <= 1e-5 && std::abs(a - af) <= 1e-5) {
-          cand.finalize();
-          out_profile = std::move(cand);
-          return true;
-        }
+      }
+      cand.append_phase(dts[k], q, v, a, jks[k]);
+      integrate_step(dts[k], q, v, a, jks[k], q, v, a);
+      if (v < lim.v_min - v_tol || v > lim.v_max + v_tol ||
+          a < lim.a_min - 1e-7 || a > lim.a_max + 1e-7)
+      {
+        return false;
       }
     }
-    return false;
-  };
-  if (try_dir(1.0) || try_dir(-1.0)) {
+    if (cand.phases.empty() || std::abs(v - vf) > 1e-5 || std::abs(a - af) > 1e-5) {
+      return false;
+    }
+    cand.finalize();
+    if (std::abs(cand.duration - T_target) > 1e-9 * (1.0 + T_target)) {
+      return false;
+    }
+    out_profile = std::move(cand);
     return true;
+  };
+
+  // a1 >= max(a0, af), jerks (+j, 0, -j):
+  //   a1^2 - (j*T + a0 + af)*a1 + j*dv + (a0^2 + af^2)/2 = 0.
+  // a1 <= min(a0, af), jerks (-j, 0, +j):
+  //   a1^2 + (j*T - a0 - af)*a1 + (a0^2 + af^2)/2 - j*dv = 0.
+  for (const double j_sgn : {1.0, -1.0}) {
+    const double jv = j_sgn * j;
+    RootList roots;
+    solve_quadratic(
+      1.0, -(jv * T_target + a0 + af), jv * dv + 0.5 * (a0 * a0 + af * af), roots);
+    for (int i = 0; i < roots.n; ++i) {
+      const double a1 = roots.r[i];
+      const bool in_region = j_sgn > 0.0 ?
+        (a1 >= std::max(a0, af) - 1e-9) : (a1 <= std::min(a0, af) + 1e-9);
+      if (in_region && try_plateau(a1)) {
+        return true;
+      }
+    }
   }
-  // Fallback: exact velocity cruise at af=0 if reachable, or hold vf after min_p if af==0.
+  // min(a0, af) <= a1 <= max(a0, af), both ramps share the sign of (af - a0):
+  //   dv = |af - a0| * (a0 + af) / (2 j) + a1 * (T - |af - a0| / j).
+  {
+    const double ramp_time = std::abs(af - a0) / j;
+    const double hold = T_target - ramp_time;
+    if (hold > 1e-12) {
+      const double a1 = (dv - ramp_time * 0.5 * (a0 + af)) / hold;
+      if (a1 >= std::min(a0, af) - 1e-9 && a1 <= std::max(a0, af) + 1e-9 && try_plateau(a1)) {
+        return true;
+      }
+    }
+  }
+  // Fallback: hold vf after the minimum-time transition when the target acceleration is zero.
   if (std::abs(af) <= 1e-10) {
     out_profile = min_p;
     out_profile.append_phase(T_target - min_p.duration, min_p.qf, vf, 0.0, 0.0);
@@ -3096,36 +3132,87 @@ bool solve_axis_bounded_at_duration(
 
 // ======================== Multi-DOF Synchronized Native OTG ========================
 
-MultiDoFResult solve_multidof(const MultiDoFInput & input)
+namespace
+{
+
+// Admissible durations: any T >= 0 (CONTINUOUS) or a whole number >= 1 of dt (DISCRETE).
+struct DurationGrid
+{
+  bool discrete = false;
+  double dt = 0.0;
+
+  double quantize_up(double t) const
+  {
+    if (!discrete) {
+      return t;
+    }
+    return std::max(dt, std::ceil(t / dt - 1e-9) * dt);
+  }
+
+  bool contains(double t) const
+  {
+    if (!discrete) {
+      return true;
+    }
+    const double steps = std::round(t / dt);
+    return steps >= 1.0 && std::abs(t - steps * dt) <= std::min(kTimeTol, 1e-3 * dt);
+  }
+};
+
+// Final guard for the documented duration contract of a successful result.
+bool honors_duration_contract(
+  const MultiDoFInput & in, const DurationGrid & grid, const MultiDoFResult & r)
+{
+  if (!std::isfinite(r.duration) || r.duration < 0.0 || r.duration > in.max_duration + kTimeTol ||
+      (in.minimum_duration && r.duration < *in.minimum_duration - kTimeTol) ||
+      (in.exact_duration && std::abs(r.duration - *in.exact_duration) > kTimeTol) ||
+      !grid.contains(r.duration) || r.profiles.size() != in.current.size())
+  {
+    return false;
+  }
+  const double tol = 1e-6 * (1.0 + r.duration);
+  const bool independent = r.synchronization == Synchronization::NONE && !in.exact_duration;
+  double longest = 0.0;
+  for (const auto & p : r.profiles) {
+    if (!std::isfinite(p.duration) || p.duration < 0.0) {
+      return false;
+    }
+    longest = std::max(longest, p.duration);
+    if (independent) {
+      if ((in.minimum_duration && p.duration < *in.minimum_duration - tol) ||
+          !grid.contains(p.duration))
+      {
+        return false;
+      }
+    } else if (std::abs(p.duration - r.duration) > tol) {
+      return false;
+    }
+  }
+  return !independent || std::abs(longest - r.duration) <= tol;
+}
+
+MultiDoFResult solve_multidof_impl(const MultiDoFInput & input, const DurationGrid & grid)
 {
   MultiDoFResult res;
   const size_t N = input.current.size();
-  if (N == 0 || input.target.size() != N || input.limits.size() != N) {
-    return res;
-  }
-  if (std::isnan(input.max_duration) || input.max_duration < 0.0 ||
-      (input.exact_duration && (!std::isfinite(*input.exact_duration) || *input.exact_duration < 0.0)) ||
-      (input.minimum_duration && (!std::isfinite(*input.minimum_duration) || *input.minimum_duration < 0.0)) ||
-      (input.exact_duration && input.minimum_duration &&
-       *input.exact_duration < *input.minimum_duration - kTimeTol))
-  {
-    return res;
-  }
-
   res.independent_min_durations.assign(N, 0.0);
   res.profiles.resize(N);
 
-  auto quantize_up = [&](double t) -> double {
-    if (input.discretization != DurationDiscretization::DISCRETE) {
-      return t;
-    }
-    const double dt = std::max(1e-6, input.dt_step);
-    return std::max(dt, std::ceil(t / dt - 1e-9) * dt);
+  const double T_floor = input.minimum_duration.value_or(0.0);
+  auto quantize_up = [&grid](double t) {return grid.quantize_up(t);};
+  auto exceeds_max = [&input](double t) {return t > input.max_duration + kTimeTol;};
+  auto succeed = [&res](double T, Synchronization sync) {
+    res.ok = true;
+    res.status = SolveStatus::OK;
+    res.duration = T;
+    res.synchronization = sync;
+    res.failed_dof = -1;
+    res.next_feasible_duration = std::numeric_limits<double>::infinity();
   };
 
   // Velocity control interface.
   if (input.control_interface == ControlInterface::VELOCITY) {
-    double T_max = input.minimum_duration.value_or(0.0);
+    double T_max = T_floor;
     for (size_t j = 0; j < N; ++j) {
       if (!solve_axis_velocity_min_time(
             input.current[j], input.target[j].v, input.target[j].a, input.limits[j], res.profiles[j]))
@@ -3136,33 +3223,149 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
       res.independent_min_durations[j] = res.profiles[j].duration;
       T_max = std::max(T_max, res.profiles[j].duration);
     }
+
     if (input.synchronization == Synchronization::NONE && !input.exact_duration) {
       // NONE retains independent profiles, but duration bounds still apply to every axis.
-      if (T_max > input.max_duration + kTimeTol) {
-        res.next_feasible_duration = T_max;
+      std::vector<double> T_axis(N, 0.0);
+      size_t longest = 0;
+      for (size_t j = 0; j < N; ++j) {
+        T_axis[j] = quantize_up(std::max(res.independent_min_durations[j], T_floor));
+        if (T_axis[j] > T_axis[longest]) {
+          longest = j;
+        }
+      }
+      if (exceeds_max(T_axis[longest])) {
+        res.failed_dof = static_cast<int>(longest);
+        res.next_feasible_duration = T_axis[longest];
         return res;
       }
       for (size_t j = 0; j < N; ++j) {
-        const double T_axis = quantize_up(std::max(
-          res.independent_min_durations[j], input.minimum_duration.value_or(0.0)));
-        if (T_axis > input.max_duration + kTimeTol ||
-            !solve_axis_velocity_at_duration(
+        if (!solve_axis_velocity_at_duration(
               input.current[j], input.target[j].v, input.target[j].a,
-              input.limits[j], T_axis, res.profiles[j]))
+              input.limits[j], T_axis[j], res.profiles[j]))
         {
           res.failed_dof = static_cast<int>(j);
           return res;
         }
-        T_max = std::max(T_max, T_axis);
       }
-      res.ok = true;
-      res.status = SolveStatus::OK;
-      res.duration = T_max;
+      succeed(T_axis[longest], Synchronization::NONE);
       return res;
     }
-    double T_sync = input.exact_duration.has_value() ? *input.exact_duration : quantize_up(T_max);
-    if (T_sync < T_max - kTimeTol || T_sync > input.max_duration) {
-      res.next_feasible_duration = T_max;
+
+    // PHASE: v_j(t) = v0_j + dv_j * sigma(t) with one normalized profile sigma: 0 -> 1, so
+    // every axis velocity change stays proportional for the whole trajectory.
+    if (input.synchronization == Synchronization::PHASE) {
+      size_t lead = 0;
+      double max_dv = 0.0;
+      for (size_t j = 0; j < N; ++j) {
+        const double d = std::abs(input.target[j].v - input.current[j].v);
+        if (d > max_dv) {
+          max_dv = d;
+          lead = j;
+        }
+      }
+      auto at_rest_acc = [&input](size_t j) {
+        return std::abs(input.current[j].a) <= 1e-9 && std::abs(input.target[j].a) <= 1e-9;
+      };
+      std::vector<AxisProfile> phase_profiles(N);
+      double T_phase = 0.0;
+      bool phase_ok = false;
+      if (max_dv <= 1e-12) {
+        // No velocity change on any axis: proportional only as a shared constant-velocity hold.
+        bool holds = true;
+        for (size_t j = 0; j < N && holds; ++j) {
+          holds = at_rest_acc(j);
+        }
+        T_phase = input.exact_duration ? *input.exact_duration : quantize_up(T_floor);
+        if (holds && !exceeds_max(T_phase)) {
+          for (size_t j = 0; j < N; ++j) {
+            phase_profiles[j].append_phase(
+              T_phase, input.current[j].q, input.current[j].v, 0.0, 0.0);
+            phase_profiles[j].finalize();
+          }
+          phase_ok = true;
+        }
+      } else {
+        const double dv_lead = input.target[lead].v - input.current[lead].v;
+        const double a0_n = input.current[lead].a / dv_lead;
+        const double af_n = input.target[lead].a / dv_lead;
+        // Normalized limits: sigma takes the role of velocity, sigma' of acceleration and
+        // sigma'' of jerk; intersect every moving axis's limits.
+        AxisLimits s_lim;
+        s_lim.v_min = -std::numeric_limits<double>::infinity();
+        s_lim.v_max = std::numeric_limits<double>::infinity();
+        s_lim.a_min = -std::numeric_limits<double>::infinity();
+        s_lim.a_max = std::numeric_limits<double>::infinity();
+        s_lim.j_max = std::numeric_limits<double>::infinity();
+        bool proportional = true;
+        for (size_t j = 0; j < N && proportional; ++j) {
+          const double dvj = input.target[j].v - input.current[j].v;
+          if (std::abs(dvj) <= 1e-12) {
+            proportional = at_rest_acc(j);
+            continue;
+          }
+          if (std::abs(input.current[j].a / dvj - a0_n) > 1e-6 ||
+              std::abs(input.target[j].a / dvj - af_n) > 1e-6)
+          {
+            proportional = false;
+            break;
+          }
+          const auto & lj = input.limits[j];
+          const double v0j = input.current[j].v;
+          if (dvj > 0.0) {
+            s_lim.v_max = std::min(s_lim.v_max, (lj.v_max - v0j) / dvj);
+            s_lim.v_min = std::max(s_lim.v_min, (lj.v_min - v0j) / dvj);
+            s_lim.a_max = std::min(s_lim.a_max, lj.a_max / dvj);
+            s_lim.a_min = std::max(s_lim.a_min, lj.a_min / dvj);
+          } else {
+            s_lim.v_max = std::min(s_lim.v_max, (lj.v_min - v0j) / dvj);
+            s_lim.v_min = std::max(s_lim.v_min, (lj.v_max - v0j) / dvj);
+            s_lim.a_max = std::min(s_lim.a_max, lj.a_min / dvj);
+            s_lim.a_min = std::max(s_lim.a_min, lj.a_max / dvj);
+          }
+          s_lim.j_max = std::min(s_lim.j_max, lj.j_max / std::abs(dvj));
+        }
+        const AxisState n0{0.0, 0.0, a0_n};
+        AxisProfile s_min;
+        AxisProfile s_prof;
+        if (proportional && std::isfinite(a0_n) && std::isfinite(af_n) &&
+            std::isfinite(s_lim.j_max) && s_lim.j_max > 0.0 &&
+            solve_axis_velocity_min_time(n0, 1.0, af_n, s_lim, s_min))
+        {
+          T_phase = input.exact_duration ?
+            *input.exact_duration : quantize_up(std::max(s_min.duration, T_floor));
+          if (!exceeds_max(T_phase) && T_phase >= s_min.duration - kTimeTol &&
+              solve_axis_velocity_at_duration(n0, 1.0, af_n, s_lim, T_phase, s_prof))
+          {
+            for (size_t j = 0; j < N; ++j) {
+              const double dvj = input.target[j].v - input.current[j].v;
+              const double scale = std::abs(dvj) <= 1e-12 ? 0.0 : dvj;
+              const double q0j = input.current[j].q;
+              const double v0j = input.current[j].v;
+              double t_start = 0.0;
+              for (const auto & ph : s_prof.phases) {
+                phase_profiles[j].append_phase(
+                  ph.dt, q0j + v0j * t_start + scale * ph.q0, v0j + scale * ph.v0,
+                  scale * ph.a0, scale * ph.j);
+                t_start += ph.dt;
+              }
+              phase_profiles[j].finalize();
+            }
+            phase_ok = true;
+          }
+        }
+      }
+      if (phase_ok) {
+        res.profiles = std::move(phase_profiles);
+        succeed(T_phase, Synchronization::PHASE);
+        return res;
+      }
+      // Incompatible endpoints or no shared profile within the duration bounds: use TIME.
+    }
+
+    const double T_sync = input.exact_duration ? *input.exact_duration : quantize_up(T_max);
+    if (T_sync < T_max - kTimeTol || exceeds_max(T_sync)) {
+      res.next_feasible_duration = quantize_up(T_max);
       res.status = SolveStatus::INFEASIBLE;
       return res;
     }
@@ -3176,9 +3379,7 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
         return res;
       }
     }
-    res.ok = true;
-    res.status = SolveStatus::OK;
-    res.duration = T_sync;
+    succeed(T_sync, Synchronization::TIME);
     return res;
   }
 
@@ -3221,42 +3422,118 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
     T_min_all = std::max(T_min_all, min_profs[j].duration);
   }
 
-  if (all_zero && !input.exact_duration.has_value() && !input.minimum_duration.has_value()) {
-    const double T0 = (input.discretization == DurationDiscretization::DISCRETE) ? input.dt_step : 0.0;
+  auto dwell_all = [&](double T, std::vector<AxisProfile> & out) {
+    out.assign(N, AxisProfile{});
     for (size_t j = 0; j < N; ++j) {
-      res.profiles[j].clear();
       const double qc = std::clamp(input.current[j].q, input.limits[j].q_min, input.limits[j].q_max);
-      res.profiles[j].append_phase(T0, qc, 0.0, 0.0, 0.0);
-      res.profiles[j].finalize();
+      out[j].append_phase(T, qc, 0.0, 0.0, 0.0);
+      out[j].finalize();
     }
-    res.ok = true;
-    res.status = SolveStatus::OK;
-    res.duration = T0;
+  };
+
+  if (all_zero && !input.exact_duration.has_value() && !input.minimum_duration.has_value()) {
+    // Stationary at rest: the shortest admissible duration (one step when DISCRETE).
+    const double T0 = grid.discrete ? grid.dt : 0.0;
+    if (exceeds_max(T0)) {
+      res.next_feasible_duration = T0;
+      res.status = SolveStatus::INFEASIBLE;
+      return res;
+    }
+    dwell_all(T0, res.profiles);
+    succeed(T0, input.synchronization);
     return res;
   }
+
+  // Earliest admissible duration >= T_start at which axis j alone has a profile, skipping
+  // its unconstrained blocked intervals. out_T reports the last duration examined.
+  auto solve_axis_from = [&](
+    size_t j, double T_start, AxisProfile & out, double & out_T, SolveStatus & out_status) -> bool
+    {
+      double T = quantize_up(T_start);
+      for (int iter = 0; iter < 32; ++iter) {
+        for (int hop = 0; hop < 32; ++hop) {
+          bool jumped = false;
+          for (const auto & blk : unc_s1[j].blocked_intervals) {
+            if (T > blk.first + kTimeTol && T < blk.second - kTimeTol) {
+              T = quantize_up(blk.second);
+              jumped = true;
+              break;
+            }
+          }
+          if (!jumped) {
+            break;
+          }
+        }
+        out_T = T;
+        if (exceeds_max(T)) {
+          out_status = SolveStatus::INFEASIBLE;
+          return false;
+        }
+        if (std::abs(T - min_profs[j].duration) <= kTimeTol) {
+          out = min_profs[j];
+          return true;
+        }
+        double next_T = 0.0;
+        SolveStatus st = SolveStatus::INFEASIBLE;
+        if (solve_axis_bounded_at_duration(
+              input.current[j], input.target[j], input.limits[j], T, out, next_T, 0, &st))
+        {
+          return true;
+        }
+        out_status = st;
+        if (!std::isfinite(next_T) || next_T <= T + kTimeTol) {
+          return false;
+        }
+        T = quantize_up(next_T);
+      }
+      out_status = SolveStatus::SEARCH_FAILED;
+      return false;
+    };
 
   if (input.synchronization == Synchronization::NONE && !input.exact_duration.has_value()) {
-    res.profiles = std::move(min_profs);
-    res.duration = T_min_all;
-    res.ok = true;
-    res.status = SolveStatus::OK;
+    // Independent axis timing; every axis honors the minimum, maximum and grid on its own.
+    double T_end = 0.0;
+    for (size_t j = 0; j < N; ++j) {
+      double T_j = 0.0;
+      SolveStatus st = SolveStatus::INFEASIBLE;
+      if (!solve_axis_from(j, std::max(min_profs[j].duration, T_floor), res.profiles[j], T_j, st)) {
+        res.failed_dof = static_cast<int>(j);
+        res.status = st;
+        if (exceeds_max(T_j)) {
+          res.next_feasible_duration = T_j;
+        }
+        return res;
+      }
+      T_end = std::max(T_end, T_j);
+    }
+    succeed(T_end, Synchronization::NONE);
     return res;
   }
 
-  // Phase synchronization (straight-line collinear motion in joint space when endpoints are collinear).
-  if (input.synchronization == Synchronization::PHASE && !input.exact_duration.has_value()) {
-    size_t lead = 0;
-    double max_dq = 0.0;
-    for (size_t j = 0; j < N; ++j) {
-      const double d = std::abs(input.target[j].q - input.current[j].q);
-      if (d > max_dq) {
-        max_dq = d;
-        lead = j;
+  // Phase synchronization: q_j(t) = q0_j + dq_j * s(t) with one normalized profile s: 0 -> 1
+  // (a straight line in joint space), at the exact duration or the earliest admissible one.
+  if (input.synchronization == Synchronization::PHASE) {
+    std::vector<AxisProfile> phase_profiles;
+    double T_phase = 0.0;
+    bool phase_ok = false;
+    if (all_zero) {
+      // Every axis stationary at rest: a shared dwell is trivially phase-synchronized.
+      T_phase = input.exact_duration ? *input.exact_duration : quantize_up(T_floor);
+      if (!exceeds_max(T_phase)) {
+        dwell_all(T_phase, phase_profiles);
+        phase_ok = true;
       }
-    }
-    if (max_dq > 1e-11) {
-      const double dq_lead = input.target[lead].q - input.current[lead].q;
-      bool collinear = true;
+    } else {
+      size_t lead = 0;
+      double max_dq = 0.0;
+      for (size_t j = 0; j < N; ++j) {
+        const double d = std::abs(input.target[j].q - input.current[j].q);
+        if (d > max_dq) {
+          max_dq = d;
+          lead = j;
+        }
+      }
+      bool collinear = max_dq > 1e-11;
       AxisLimits s_lim;
       s_lim.q_min = -std::numeric_limits<double>::infinity();
       s_lim.q_max = std::numeric_limits<double>::infinity();
@@ -3265,18 +3542,20 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
       s_lim.a_min = -std::numeric_limits<double>::infinity();
       s_lim.a_max = std::numeric_limits<double>::infinity();
       s_lim.j_max = std::numeric_limits<double>::infinity();
-
-      const AxisState lead_s0{0.0, input.current[lead].v / dq_lead, input.current[lead].a / dq_lead};
-      const AxisState lead_sf{1.0, input.target[lead].v / dq_lead, input.target[lead].a / dq_lead};
-
-      for (size_t j = 0; j < N; ++j) {
+      AxisState lead_s0;
+      AxisState lead_sf;
+      if (collinear) {
+        const double dq_lead = input.target[lead].q - input.current[lead].q;
+        lead_s0 = {0.0, input.current[lead].v / dq_lead, input.current[lead].a / dq_lead};
+        lead_sf = {1.0, input.target[lead].v / dq_lead, input.target[lead].a / dq_lead};
+      }
+      for (size_t j = 0; j < N && collinear; ++j) {
         const double dqj = input.target[j].q - input.current[j].q;
         if (std::abs(dqj) < 1e-11) {
           if (std::abs(input.current[j].v) > 1e-9 || std::abs(input.target[j].v) > 1e-9 ||
               std::abs(input.current[j].a) > 1e-9 || std::abs(input.target[j].a) > 1e-9)
           {
             collinear = false;
-            break;
           }
           continue;
         }
@@ -3314,37 +3593,66 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
         }
         s_lim.j_max = std::min(s_lim.j_max, lj.j_max / std::abs(dqj));
       }
-      if (collinear) {
-        AxisProfile s_prof;
-        if (solve_axis_bounded_min_time(lead_s0, lead_sf, s_lim, s_prof)) {
-          const double T_ph = quantize_up(std::max(s_prof.duration, input.minimum_duration.value_or(0.0)));
-          double next_T = 0.0;
-          if (std::abs(T_ph - s_prof.duration) <= kTimeTol ||
-              solve_axis_bounded_at_duration(lead_s0, lead_sf, s_lim, T_ph, s_prof, next_T))
-          {
-            for (size_t j = 0; j < N; ++j) {
-              const double dqj = input.target[j].q - input.current[j].q;
-              res.profiles[j].clear();
-              for (const auto & ph : s_prof.phases) {
-                res.profiles[j].append_phase(
-                  ph.dt, input.current[j].q + dqj * ph.q0, dqj * ph.v0, dqj * ph.a0, dqj * ph.j);
-              }
-              res.profiles[j].finalize();
+      AxisProfile s_min;
+      AxisProfile s_prof;
+      bool s_ok = false;
+      if (collinear && solve_axis_bounded_min_time(lead_s0, lead_sf, s_lim, s_min)) {
+        if (input.exact_duration) {
+          T_phase = *input.exact_duration;
+          if (!exceeds_max(T_phase) && T_phase >= s_min.duration - kTimeTol) {
+            double next_T = 0.0;
+            if (std::abs(T_phase - s_min.duration) <= kTimeTol) {
+              s_prof = s_min;
+              s_ok = true;
+            } else {
+              s_ok = solve_axis_bounded_at_duration(lead_s0, lead_sf, s_lim, T_phase, s_prof, next_T);
             }
-            res.duration = s_prof.duration;
-            res.ok = true;
-            res.status = SolveStatus::OK;
-            return res;
+          }
+        } else {
+          T_phase = quantize_up(std::max(s_min.duration, T_floor));
+          for (int iter = 0; iter < 32 && !s_ok && !exceeds_max(T_phase); ++iter) {
+            if (std::abs(T_phase - s_min.duration) <= kTimeTol) {
+              s_prof = s_min;
+              s_ok = true;
+              break;
+            }
+            double next_T = 0.0;
+            if (solve_axis_bounded_at_duration(lead_s0, lead_sf, s_lim, T_phase, s_prof, next_T)) {
+              s_ok = true;
+              break;
+            }
+            if (!std::isfinite(next_T) || next_T <= T_phase + kTimeTol) {
+              break;
+            }
+            T_phase = quantize_up(next_T);
           }
         }
       }
+      if (s_ok) {
+        phase_profiles.assign(N, AxisProfile{});
+        for (size_t j = 0; j < N; ++j) {
+          const double dqj = input.target[j].q - input.current[j].q;
+          for (const auto & ph : s_prof.phases) {
+            phase_profiles[j].append_phase(
+              ph.dt, input.current[j].q + dqj * ph.q0, dqj * ph.v0, dqj * ph.a0, dqj * ph.j);
+          }
+          phase_profiles[j].finalize();
+        }
+        phase_ok = true;
+      }
     }
+    if (phase_ok) {
+      res.profiles = std::move(phase_profiles);
+      succeed(T_phase, Synchronization::PHASE);
+      return res;
+    }
+    // Endpoints not collinear or no shared profile within the duration bounds: use TIME.
   }
 
   // Exact duration mode.
   if (input.exact_duration.has_value()) {
     const double T_target = *input.exact_duration;
-    if (T_target > input.max_duration) {
+    if (exceeds_max(T_target)) {
       res.status = SolveStatus::INFEASIBLE;
       return res;
     }
@@ -3371,20 +3679,18 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
         return res;
       }
     }
-    res.duration = T_target;
-    res.ok = true;
-    res.status = SolveStatus::OK;
+    succeed(T_target, Synchronization::TIME);
     return res;
   }
 
   // Free-duration Time synchronization: unconstrained blocked-interval union skipping +
   // bounded-position fixed-duration search.
-  double T_cand = std::max(T_min_all, input.minimum_duration.value_or(0.0));
+  double T_cand = std::max(T_min_all, T_floor);
   T_cand = quantize_up(T_cand);
   SolveStatus last_fail_status = SolveStatus::SEARCH_FAILED;
 
   for (int iter = 0; iter < 32; ++iter) {
-    if (T_cand > input.max_duration) {
+    if (exceeds_max(T_cand)) {
       break;
     }
     // Skip any known unconstrained blocked interval across all DoFs immediately.
@@ -3401,7 +3707,7 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
         }
       }
     }
-    if (T_cand > input.max_duration) {
+    if (exceeds_max(T_cand)) {
       break;
     }
 
@@ -3431,9 +3737,7 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
       }
     }
     if (all_ok) {
-      res.duration = T_cand;
-      res.ok = true;
-      res.status = SolveStatus::OK;
+      succeed(T_cand, Synchronization::TIME);
       return res;
     }
     if (max_next <= T_cand + kTimeTol) {
@@ -3444,7 +3748,52 @@ MultiDoFResult solve_multidof(const MultiDoFInput & input)
     T_cand = quantize_up(max_next);
   }
 
-  res.status = (T_cand > input.max_duration) ? SolveStatus::INFEASIBLE : last_fail_status;
+  if (exceeds_max(T_cand)) {
+    res.status = SolveStatus::INFEASIBLE;
+    res.next_feasible_duration = T_cand;
+  } else {
+    res.status = last_fail_status;
+  }
+  return res;
+}
+
+}  // namespace
+
+MultiDoFResult solve_multidof(const MultiDoFInput & input)
+{
+  MultiDoFResult invalid;
+  const size_t N = input.current.size();
+  if (N == 0 || input.target.size() != N || input.limits.size() != N) {
+    return invalid;
+  }
+  if (std::isnan(input.max_duration) || input.max_duration < 0.0 ||
+      (input.exact_duration && (!std::isfinite(*input.exact_duration) || *input.exact_duration < 0.0)) ||
+      (input.minimum_duration && (!std::isfinite(*input.minimum_duration) || *input.minimum_duration < 0.0)) ||
+      (input.exact_duration && input.minimum_duration &&
+       *input.exact_duration < *input.minimum_duration - kTimeTol))
+  {
+    return invalid;
+  }
+  DurationGrid grid;
+  grid.discrete = input.discretization == DurationDiscretization::DISCRETE;
+  if (grid.discrete) {
+    if (!std::isfinite(input.dt_step) || input.dt_step <= 0.0) {
+      return invalid;
+    }
+    grid.dt = input.dt_step;
+    if (input.exact_duration && !grid.contains(*input.exact_duration)) {
+      return invalid;
+    }
+  }
+
+  MultiDoFResult res = solve_multidof_impl(input, grid);
+  if (res.ok && !honors_duration_contract(input, grid, res)) {
+    // Never hand out a trajectory that breaks the requested duration bounds.
+    MultiDoFResult rejected;
+    rejected.status = SolveStatus::SEARCH_FAILED;
+    rejected.independent_min_durations = std::move(res.independent_min_durations);
+    return rejected;
+  }
   return res;
 }
 

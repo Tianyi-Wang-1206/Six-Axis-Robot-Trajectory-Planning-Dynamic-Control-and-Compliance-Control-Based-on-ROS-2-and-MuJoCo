@@ -624,6 +624,7 @@ void Lite6CTCController::configure_trajectory_action()
         splice = std::make_shared<SpliceExecution>();
         splice->trajectory = req->trajectory;
         splice->switch_time = seconds(req->switch_time);
+        splice->switch_time_msg = req->switch_time;
         splice->t0_sec = splice->switch_time;
         splice->uniform_1khz = uniform_1khz;
         splice->controller_epoch = active_epoch;
@@ -1132,6 +1133,26 @@ void Lite6CTCController::finish_trajectory_cycle(double dt)
     }
     execution->result.store(TrajectoryResult::SUCCEEDED);
   }
+}
+
+void Lite6CTCController::latch_finished_rigid_trajectory()
+{
+  // RT only. Runs in the cycle that stores a terminal result, before the non-RT monitor can
+  // retire the execution, so every finished goal is recorded with its final splice state.
+  const auto * execution = current_execution_;
+  if (!execution || execution->result.load(std::memory_order_acquire) == TrajectoryResult::RUNNING) {
+    return;
+  }
+  const auto & goal_id = execution->goal->get_goal_id();
+  if (finished_trajectory_latched_ && finished_trajectory_id_ == goal_id) {
+    return;
+  }
+  finished_trajectory_latched_ = true;
+  finished_trajectory_id_ = goal_id;
+  finished_on_splice_tail_ = execution->tail != nullptr;
+  finished_splice_switch_time_ = execution->tail != nullptr ?
+    execution->tail->switch_time_msg : builtin_interfaces::msg::Duration{};
+  status_publish_pending_ = true;
 }
 
 void Lite6CTCController::monitor_trajectory()

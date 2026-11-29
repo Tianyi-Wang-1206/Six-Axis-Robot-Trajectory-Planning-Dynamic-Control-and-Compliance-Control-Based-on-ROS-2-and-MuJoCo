@@ -70,6 +70,8 @@ private:
   struct SpliceExecution {
     trajectory_msgs::msg::JointTrajectory trajectory;
     double switch_time = 0.0;
+    // Requested switch_time verbatim, reported back when this tail finishes a goal.
+    builtin_interfaces::msg::Duration switch_time_msg;
     double t0_sec = 0.0;
     bool uniform_1khz = true;
     uint64_t controller_epoch = 0;
@@ -167,6 +169,12 @@ private:
   // Borrowed from the RT buffer once per update; valid until the next RT read.
   TrajectoryExecution * current_execution_ = nullptr;
   std::atomic<const TrajectoryExecution *> rt_seen_execution_{nullptr};
+  // RT-owned record of the most recently finished rigid goal, published in ControllerStatus.
+  void latch_finished_rigid_trajectory();
+  bool finished_trajectory_latched_ = false;
+  std::array<uint8_t, 16> finished_trajectory_id_{};
+  bool finished_on_splice_tail_ = false;
+  builtin_interfaces::msg::Duration finished_splice_switch_time_{};
   static constexpr size_t kMaxTrajectoryPoints = 300001;
   std::vector<double> execution_max_joint_velocity_, execution_max_joint_acceleration_;
   double execution_position_limit_tolerance_ = 1e-4;

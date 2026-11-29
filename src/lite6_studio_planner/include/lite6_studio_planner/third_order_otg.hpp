@@ -137,7 +137,8 @@ bool solve_axis_velocity_min_time(
   const AxisLimits & lim,
   AxisProfile & out_profile);
 
-// Exact 1-DOF velocity transition at exact duration T >= T_min_vel.
+// Exact 1-DOF velocity transition at exact duration T >= T_min_vel, for any initial and
+// final acceleration: full-jerk ramp a0 -> a1, hold a1, full-jerk ramp a1 -> af.
 bool solve_axis_velocity_at_duration(
   const AxisState & s0,
   double vf,
@@ -208,6 +209,25 @@ bool solve_axis_bounded_at_duration(
   SolveStatus * out_status = nullptr);
 
 // Multi-DOF native 3rd-order time-optimal trajectory generator input and output.
+//
+// Duration contract, enforced on every successful result:
+//  - duration <= max_duration and, when given, duration >= minimum_duration and
+//    duration == exact_duration;
+//  - DISCRETE requires a finite, positive dt_step; every duration is then a whole number
+//    (>= 1) of dt_step, so an exact_duration off that grid is rejected;
+//  - NONE keeps independent axis durations: each axis individually honors
+//    minimum_duration, max_duration and the grid, and duration is the longest axis.
+//    An exact_duration applies to every axis.
+//
+// Synchronization:
+//  - TIME: all axes finish together.
+//  - PHASE: all axes follow one shared normalized profile (a straight line in joint space
+//    for POSITION; proportional velocity changes for VELOCITY). This needs compatible
+//    endpoints (collinear position changes with proportional endpoint derivatives, or
+//    velocity changes proportional to the endpoint accelerations) and a shared profile
+//    within the duration constraints; otherwise the solver continues with TIME.
+//  - NONE: independent axis timing.
+// MultiDoFResult::synchronization reports what was actually applied.
 struct MultiDoFInput
 {
   std::vector<AxisState> current;
@@ -227,6 +247,8 @@ struct MultiDoFResult
   bool ok = false;
   SolveStatus status = SolveStatus::INFEASIBLE;
   double duration = 0.0;
+  // Synchronization actually applied (meaningful when ok).
+  Synchronization synchronization = Synchronization::TIME;
   std::vector<double> independent_min_durations;
   std::vector<AxisProfile> profiles;
   int failed_dof = -1;
@@ -235,7 +257,7 @@ struct MultiDoFResult
 
 // Solves synchronized N-DOF 3rd-order state-to-state trajectory generation with hard
 // position limits (numerical boundary-contact search), unconstrained blocked-interval
-// handling, and optional exact/minimum duration.
+// handling, and optional exact/minimum duration (see the contract above).
 MultiDoFResult solve_multidof(const MultiDoFInput & input);
 
 }  // namespace otg

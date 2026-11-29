@@ -164,12 +164,16 @@ public:
   // Build a path-preserving stop using septic time scaling within joint limits.
   // The first tail sample matches the parent at t_switch_sec for a CTC splice;
   // out_end_sample identifies the original sample nearest the stopping point.
+  // out_source_times[k], when requested, is the block time of the original path point
+  // that tail sample k reproduces (non-decreasing; the tail is retimed, so its own
+  // elapsed time runs ahead of these).
   PauseSpliceStatus plan_pause_splice(
     const ExecutionBlock & block,
     double t_switch_sec,
     trajectory_msgs::msg::JointTrajectory & out_tail,
     size_t & out_end_sample,
-    std::string & out_error) const;
+    std::string & out_error,
+    std::vector<double> * out_source_times = nullptr) const;
 
   // Replans an entire trajectory block directly from q_actual (used when an earlier impedance
   // block finished compliantly deflected against physical contact).

@@ -3,8 +3,10 @@
 #include "ament_index_cpp/get_package_share_directory.hpp"
 #include "lite6_interfaces/compliance_validation.hpp"
 #include "lite6_interfaces/motion_contract.hpp"
+#include "lite6_interfaces/srv/splice_joint_trajectory.hpp"
 #include "lite6_kinematics/kinematics_engine.hpp"
 #include "lite6_studio_planner/dsl_parser.hpp"
+#include "lite6_studio_planner/execution_tracking.hpp"
 #include "lite6_studio_planner/program_compiler.hpp"
 
 #include <Eigen/Geometry>
@@ -17,6 +19,8 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -901,6 +905,246 @@ TEST_F(DslCompilerSpliceFixture, PauseSpliceContinuityPathPreservationAndDynamic
     ExecutionBlock jres;
     ASSERT_TRUE(compiler_->replan_remaining_block(jblk, jend, qp, jres, jerr)) << jerr;
     audit_rigid_trajectory_strict(jres.rigid_trajectory, 1.0, 1.0, 1.0, true, "joint_group_resume");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Block Progress on the Base Timeline Across Repeated PAUSE/RESUME/STEP (Stop Tails and
+//     Replanned Remainders), and Explicit Pause-Splice Outcome Reconciliation
+// ---------------------------------------------------------------------------
+TEST_F(DslCompilerSpliceFixture, PauseResumeProgressStaysOnBaseTimelineAndSpliceOutcomeIsExplicit)
+{
+  // Blended horizontal loop that ends at its start pose (like the live Preset 3 Loop 2 block).
+  const std::string loop_script = R"(
+    MoveL(Pose(xyz=[0.165,  0.070, 0.250], rpy=[3.14159, 0.0, 0.0]), vel=0.35, acc=0.8, blend=0.025)
+    MoveL(Pose(xyz=[0.335,  0.135, 0.250], rpy=[3.14159, 0.0, 0.0]), vel=0.35, acc=0.8, blend=0.025)
+    MoveL(Pose(xyz=[0.165,  0.200, 0.250], rpy=[3.14159, 0.0, 0.0]), vel=0.35, acc=0.8, blend=0.025)
+    MoveL(Pose(xyz=[0.240,  0.275, 0.250], rpy=[3.14159, 0.0, 0.0]), vel=0.35, acc=0.8, blend=0.025)
+    MoveC(
+      via=[0.370, 0.000, 0.250],
+      target=Pose(xyz=[0.240, -0.275, 0.250], rpy=[3.14159, 0.0, 0.0]),
+      vel=0.35, acc=0.8, blend=0.025
+    )
+    MoveL(Pose(xyz=[0.165, -0.200, 0.250], rpy=[3.14159, 0.0, 0.0]), vel=0.35, acc=0.8, blend=0.025)
+    MoveL(Pose(xyz=[0.260,  0.000, 0.250], rpy=[3.14159, 0.0, 0.0]), vel=0.35, acc=0.8)
+  )";
+  const std::array<double, 6> q_ready{0.0, 0.1066, 1.1100, 0.0, 1.0034, 0.0};
+  CompiledProgram prog;
+  std::vector<D> diags;
+  ASSERT_TRUE(compiler_->compile(loop_script, q_ready, prog, diags))
+    << (diags.empty() ? "" : diags.front().message);
+  ASSERT_EQ(prog.blocks.size(), 1u);
+  const auto base = std::make_shared<const ExecutionBlock>(prog.blocks.front());
+  ASSERT_EQ(base->type, ExecutionBlockType::RIGID_TRAJECTORY);
+  const size_t n_base = base->rigid_trajectory.points.size();
+  double closure = 0.0;
+  for (size_t j = 0; j < 6; ++j) {
+    closure = std::max(closure, std::abs(base->end_joints[j] - base->start_joints[j]));
+  }
+  ASSERT_LT(closure, 1e-3) << "loop must revisit its start pose at the end";
+
+  const BlockProgressMap map(base);
+  EXPECT_DOUBLE_EQ(map.at_sample(*base, 0.0), 0.0);
+  EXPECT_DOUBLE_EQ(map.at_sample(*base, static_cast<double>(n_base - 1)), 1.0);
+  EXPECT_NEAR(map.at_sample(*base, 0.5 * (n_base - 1)), 0.5, 1e-12);
+
+  auto q_of = [](const trajectory_msgs::msg::JointTrajectoryPoint & p) {
+    std::array<double, 6> q{};
+    for (size_t j = 0; j < 6; ++j) {
+      q[j] = p.positions[j];
+    }
+    return q;
+  };
+
+  // Mirrors the Studio node: 50 Hz feedback mapped onto the base timeline, a floor that is
+  // never lowered, and the largest backward step of the raw mapping (fidelity check).
+  double floor = 0.0;
+  double worst_raw_drop = 0.0;
+  auto report = [&](double raw) {
+    worst_raw_drop = std::max(worst_raw_drop, floor - raw);
+    floor = std::max(floor, raw);
+  };
+  auto run_block = [&](const ExecutionBlock & exec, size_t from, size_t to) {
+    for (size_t k = from; k <= to; k += 20) {
+      report(map.at_sample(exec, static_cast<double>(k)));
+    }
+    report(map.at_sample(exec, static_cast<double>(to)));
+  };
+  // Returns the largest progress the old elapsed-time mapping would have shown on the tail.
+  auto run_tail = [&](const ExecutionBlock & exec, double t_sw, const std::vector<double> & src) {
+    const size_t n_exec = exec.rigid_trajectory.points.size();
+    double old_max = 0.0;
+    for (size_t k = 0; k < src.size(); k += 20) {
+      const double t = t_sw + 1e-3 * static_cast<double>(k);
+      const double t_path = stop_tail_source_time(src, t_sw, t);
+      EXPECT_LE(t_path, t + 1e-9);
+      report(map.at_sample(exec, t_path * 1000.0));
+      old_max = std::max(old_max, std::min(1.0, t * 1000.0 / static_cast<double>(n_exec - 1)));
+    }
+    report(map.at_sample(exec, src.back() * 1000.0));
+    return old_max;
+  };
+  auto plan_stop = [&](const ExecutionBlock & exec, double t_sw, trajectory_msgs::msg::JointTrajectory & tail,
+      size_t & end_sample, std::vector<double> & src) {
+    std::string err;
+    const auto st = compiler_->plan_pause_splice(exec, t_sw, tail, end_sample, err, &src);
+    EXPECT_EQ(st, ProgramCompiler::PauseSpliceStatus::OK) << err;
+    EXPECT_EQ(src.size(), tail.points.size());
+    for (size_t k = 1; k < src.size(); ++k) {
+      EXPECT_GE(src[k], src[k - 1] - 1e-12);
+    }
+    EXPECT_NEAR(src.front(), dur_sec(tail.points.front().time_from_start), 1e-9);
+    EXPECT_NEAR(src.back() * 1000.0, static_cast<double>(end_sample), 0.5 + 1e-9);
+    return st == ProgramCompiler::PauseSpliceStatus::OK;
+  };
+
+  // 1) RUN, then PAUSE at 30 %: the parent runs to the switch, the retimed tail stops on the path.
+  const double t1 = std::round(base->duration_sec * 0.30 * 1000.0) / 1000.0;
+  trajectory_msgs::msg::JointTrajectory tail1;
+  size_t end1 = 0;
+  std::vector<double> src1;
+  ASSERT_TRUE(plan_stop(*base, t1, tail1, end1, src1));
+  run_block(*base, 0, static_cast<size_t>(std::llround(t1 * 1000.0)));
+  const double old_tail_max = run_tail(*base, t1, src1);
+  const double paused1 = map.at_sample(*base, static_cast<double>(end1));
+  report(paused1);
+  // The old elapsed-time mapping overstated the stop and then fell back at settlement.
+  EXPECT_GT(old_tail_max, paused1 + 0.01);
+  EXPECT_NEAR(floor, paused1, 1e-3);
+
+  // 2) RESUME: the remainder starts where the arm stopped, on the base timeline, not at 0 %.
+  ExecutionBlock rem1_blk;
+  std::string err;
+  ASSERT_TRUE(compiler_->replan_remaining_block(*base, end1, q_of(tail1.points.back()), rem1_blk, err)) << err;
+  const auto rem1 = std::make_shared<const ExecutionBlock>(std::move(rem1_blk));
+  const size_t n_rem1 = rem1->rigid_trajectory.points.size();
+  EXPECT_NEAR(map.at_sample(*rem1, 0.0), paused1, 0.005);
+  EXPECT_LT(1.0 / static_cast<double>(n_rem1 - 1), 0.01);  // old mapping: ~0 % of the block
+  const double t2 = std::round(rem1->duration_sec * 0.35 * 1000.0) / 1000.0;
+  run_block(*rem1, 0, static_cast<size_t>(std::llround(t2 * 1000.0)));
+
+  // 3) PAUSE again inside the remainder (stop tail spliced onto the remainder).
+  trajectory_msgs::msg::JointTrajectory tail2;
+  size_t end2 = 0;
+  std::vector<double> src2;
+  ASSERT_TRUE(plan_stop(*rem1, t2, tail2, end2, src2));
+  run_tail(*rem1, t2, src2);
+  const double paused2 = map.at_sample(*rem1, static_cast<double>(end2));
+  report(paused2);
+  EXPECT_GT(paused2, paused1 + 0.05);
+
+  // 4) STEP continuation: the second remainder finishes the block at 100 %.
+  ExecutionBlock rem2_blk;
+  ASSERT_TRUE(compiler_->replan_remaining_block(*rem1, end2, q_of(tail2.points.back()), rem2_blk, err)) << err;
+  EXPECT_NEAR(map.at_sample(rem2_blk, 0.0), paused2, 0.005);
+  run_block(rem2_blk, 0, rem2_blk.rigid_trajectory.points.size() - 1);
+  EXPECT_GE(floor, 0.999);
+  // The mapping itself never moves backward by more than rounding at the stop/resume seams.
+  EXPECT_LT(worst_raw_drop, 0.005);
+
+  // 5) Tail-time helper edges.
+  EXPECT_DOUBLE_EQ(stop_tail_source_time(src1, t1, t1 - 0.2), t1 - 0.2);
+  EXPECT_DOUBLE_EQ(stop_tail_source_time(src1, t1, t1 + 100.0), src1.back());
+  EXPECT_DOUBLE_EQ(stop_tail_source_time({}, t1, t1 + 0.3), t1 + 0.3);
+
+  // 6) On a slower copy of the loop, a stop early in the block lies within 0.01 rad of the
+  //    block's FINAL pose: the removed pose test would have declared the block complete and
+  //    skipped almost all of it. The explicit finished-goal record decides instead, and the
+  //    preserved remainder covers the rest of the loop.
+  {
+    std::string slow_script = loop_script;
+    for (size_t offset = 0; (offset = slow_script.find("vel=0.35, acc=0.8", offset)) != std::string::npos;) {
+      slow_script.replace(offset, 17, "vel=0.15, acc=0.3");
+      offset += 17;
+    }
+    CompiledProgram slow_prog;
+    diags.clear();
+    ASSERT_TRUE(compiler_->compile(slow_script, q_ready, slow_prog, diags))
+      << (diags.empty() ? "" : diags.front().message);
+    ASSERT_EQ(slow_prog.blocks.size(), 1u);
+    const auto slow = std::make_shared<const ExecutionBlock>(slow_prog.blocks.front());
+    const BlockProgressMap slow_map(slow);
+    bool found = false;
+    for (double t_sw = 0.01; t_sw < 0.1 && !found; t_sw += 0.005) {
+      trajectory_msgs::msg::JointTrajectory tail;
+      size_t end_sample = 0;
+      std::string tail_err;
+      if (compiler_->plan_pause_splice(*slow, t_sw, tail, end_sample, tail_err) !=
+          ProgramCompiler::PauseSpliceStatus::OK)
+      {
+        continue;
+      }
+      const auto q_stop = q_of(tail.points.back());
+      double end_err = 0.0;
+      for (size_t j = 0; j < 6; ++j) {
+        end_err = std::max(end_err, std::abs(q_stop[j] - slow->end_joints[j]));
+      }
+      if (end_err > 0.01 || end_sample < 10) {
+        continue;
+      }
+      found = true;
+      std::array<uint8_t, 16> goal{};
+      goal[3] = 42;
+      const FinishedRigidGoal record{goal, true, tail.points.front().time_from_start};
+      EXPECT_EQ(
+        resolve_pause_splice_outcome(std::nullopt, record, goal, tail.points.front().time_from_start),
+        PauseSpliceOutcome::ADOPTED);
+      EXPECT_LT(slow_map.at_sample(*slow, static_cast<double>(end_sample)), 0.05);
+      ExecutionBlock rest;
+      ASSERT_TRUE(compiler_->replan_remaining_block(*slow, end_sample, q_stop, rest, tail_err))
+        << tail_err;
+      EXPECT_GT(rest.duration_sec, 0.9 * slow->duration_sec);
+      EXPECT_LT(slow_map.at_sample(rest, 0.0), 0.05);
+      EXPECT_GE(slow_map.at_sample(rest, static_cast<double>(rest.rigid_trajectory.points.size() - 1)), 0.999);
+      for (size_t j = 0; j < 6; ++j) {
+        EXPECT_NEAR(rest.end_joints[j], slow->end_joints[j], 1e-3);
+      }
+    }
+    EXPECT_TRUE(found) << "no early stop within 0.01 rad of the final pose";
+  }
+
+  // 7) Reconciliation matrix: only explicit outcomes correlated with goal and switch time count.
+  {
+    using Resp = lite6_interfaces::srv::SpliceJointTrajectory::Response;
+    std::array<uint8_t, 16> goal{};
+    goal[0] = 7;
+    std::array<uint8_t, 16> other_goal = goal;
+    other_goal[15] = 1;
+    builtin_interfaces::msg::Duration sw;
+    sw.sec = 1;
+    sw.nanosec = 250000000u;
+    builtin_interfaces::msg::Duration other_sw = sw;
+    other_sw.nanosec += 1000000u;
+    const FinishedRigidGoal on_tail{goal, true, sw};
+    const FinishedRigidGoal completed{goal, false, builtin_interfaces::msg::Duration{}};
+    const FinishedRigidGoal unrelated{other_goal, true, sw};
+    const FinishedRigidGoal different_tail{goal, true, other_sw};
+    const SpliceServiceReply adopted{true, Resp::RESULT_ADOPTED};
+    const SpliceServiceReply withdrawn{false, Resp::RESULT_RT_TIMEOUT};
+    const SpliceServiceReply rejected{false, Resp::RESULT_REJECTED_TIMING};
+    const SpliceServiceReply unknown{false, Resp::RESULT_OUTCOME_UNKNOWN};
+    const SpliceServiceReply inconsistent{true, Resp::RESULT_REJECTED_TIMING};
+    using O = PauseSpliceOutcome;
+    // A delayed reply alone decides.
+    EXPECT_EQ(resolve_pause_splice_outcome(adopted, std::nullopt, goal, sw), O::ADOPTED);
+    EXPECT_EQ(resolve_pause_splice_outcome(withdrawn, std::nullopt, goal, sw), O::NOT_ADOPTED);
+    EXPECT_EQ(resolve_pause_splice_outcome(rejected, std::nullopt, goal, sw), O::NOT_ADOPTED);
+    // A missing (or unknown) reply: the finished-goal record decides.
+    EXPECT_EQ(resolve_pause_splice_outcome(std::nullopt, on_tail, goal, sw), O::ADOPTED);
+    EXPECT_EQ(resolve_pause_splice_outcome(std::nullopt, completed, goal, sw), O::NOT_ADOPTED);
+    EXPECT_EQ(resolve_pause_splice_outcome(unknown, on_tail, goal, sw), O::ADOPTED);
+    EXPECT_EQ(resolve_pause_splice_outcome(unknown, completed, goal, sw), O::NOT_ADOPTED);
+    EXPECT_EQ(resolve_pause_splice_outcome(adopted, on_tail, goal, sw), O::ADOPTED);
+    EXPECT_EQ(resolve_pause_splice_outcome(withdrawn, completed, goal, sw), O::NOT_ADOPTED);
+    // No correlated evidence, or contradictory evidence: unresolved.
+    EXPECT_EQ(resolve_pause_splice_outcome(std::nullopt, std::nullopt, goal, sw), O::UNRESOLVED);
+    EXPECT_EQ(resolve_pause_splice_outcome(unknown, std::nullopt, goal, sw), O::UNRESOLVED);
+    EXPECT_EQ(resolve_pause_splice_outcome(std::nullopt, unrelated, goal, sw), O::UNRESOLVED);
+    EXPECT_EQ(resolve_pause_splice_outcome(std::nullopt, different_tail, goal, sw), O::UNRESOLVED);
+    EXPECT_EQ(resolve_pause_splice_outcome(adopted, different_tail, goal, sw), O::UNRESOLVED);
+    EXPECT_EQ(resolve_pause_splice_outcome(withdrawn, on_tail, goal, sw), O::UNRESOLVED);
+    EXPECT_EQ(resolve_pause_splice_outcome(adopted, completed, goal, sw), O::UNRESOLVED);
+    EXPECT_EQ(resolve_pause_splice_outcome(inconsistent, std::nullopt, goal, sw), O::UNRESOLVED);
   }
 }
 

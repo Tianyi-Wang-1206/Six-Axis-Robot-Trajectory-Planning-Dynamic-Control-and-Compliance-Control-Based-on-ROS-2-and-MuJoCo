@@ -803,6 +803,424 @@ TEST(OtgScurvePvaTest, VelocityNoneHonorsExactMinimumMaximumAndInvalidDurations)
   }
 }
 
+constexpr double kInf = std::numeric_limits<double>::infinity();
+
+// Two rest-to-rest collinear axes with different limits (the audit reproduction input).
+MultiDoFInput two_axis_rest_to_rest()
+{
+  MultiDoFInput in;
+  in.current = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+  in.target = {{1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}};
+  in.limits = {{-kInf, kInf, -2.0, 2.0, -3.0, 3.0, 10.0}, {-kInf, kInf, -1.0, 1.0, -2.0, 2.0, 3.0}};
+  return in;
+}
+
+bool on_duration_grid(double t, double dt)
+{
+  const double steps = std::round(t / dt);
+  return steps >= 1.0 && std::abs(t - steps * dt) <= 1e-9;
+}
+
+// The documented contract every successful result must honor.
+void expect_duration_contract(const MultiDoFInput & in, const MultiDoFResult & r)
+{
+  ASSERT_TRUE(r.ok);
+  ASSERT_EQ(r.profiles.size(), in.current.size());
+  const bool discrete = in.discretization == DurationDiscretization::DISCRETE;
+  EXPECT_LE(r.duration, in.max_duration + 1e-9);
+  if (in.minimum_duration) {
+    EXPECT_GE(r.duration, *in.minimum_duration - 1e-9);
+  }
+  if (in.exact_duration) {
+    EXPECT_NEAR(r.duration, *in.exact_duration, 1e-9);
+  }
+  if (discrete) {
+    EXPECT_TRUE(on_duration_grid(r.duration, in.dt_step)) << r.duration;
+  }
+  const bool independent = r.synchronization == Synchronization::NONE && !in.exact_duration;
+  double longest = 0.0;
+  for (size_t i = 0; i < r.profiles.size(); ++i) {
+    const auto & p = r.profiles[i];
+    longest = std::max(longest, p.duration);
+    if (independent) {
+      if (in.minimum_duration) {
+        EXPECT_GE(p.duration, *in.minimum_duration - 1e-6) << "axis " << i;
+      }
+      if (discrete) {
+        EXPECT_TRUE(on_duration_grid(p.duration, in.dt_step)) << "axis " << i << " " << p.duration;
+      }
+    } else {
+      EXPECT_NEAR(p.duration, r.duration, 1e-6) << "axis " << i;
+    }
+    const bool velocity = in.control_interface == ControlInterface::VELOCITY;
+    verify_axis_profile_strict(p, in.current[i], in.target[i], in.limits[i], !velocity);
+  }
+  if (independent) {
+    EXPECT_NEAR(longest, r.duration, 1e-6);
+  }
+}
+
+// Largest deviation from one shared normalized profile, sampled over the whole trajectory:
+// q_i - q0_i = dq_i * s(t) (POSITION) or v_i - v0_i = dv_i * s(t) with matching
+// accelerations (VELOCITY).
+double phase_drift(const MultiDoFInput & in, const MultiDoFResult & r)
+{
+  const bool velocity = in.control_interface == ControlInterface::VELOCITY;
+  auto delta = [&](size_t i) {
+    return velocity ? in.target[i].v - in.current[i].v : in.target[i].q - in.current[i].q;
+  };
+  size_t lead = 0;
+  for (size_t i = 1; i < in.current.size(); ++i) {
+    if (std::abs(delta(i)) > std::abs(delta(lead))) {
+      lead = i;
+    }
+  }
+  double worst = 0.0;
+  for (int k = 0; k <= 2000; ++k) {
+    const double t = r.duration * k / 2000.0;
+    double q = 0.0, v = 0.0, a = 0.0, j = 0.0;
+    r.profiles[lead].eval(t, q, v, a, j);
+    const double s = velocity ? (v - in.current[lead].v) / delta(lead) :
+      (q - in.current[lead].q) / delta(lead);
+    const double s_rate = (velocity ? a : v) / delta(lead);
+    for (size_t i = 0; i < in.current.size(); ++i) {
+      r.profiles[i].eval(t, q, v, a, j);
+      const double value = velocity ? v - in.current[i].v : q - in.current[i].q;
+      const double rate = velocity ? a : v;
+      worst = std::max(worst, std::abs(value - delta(i) * s));
+      worst = std::max(worst, std::abs(rate - delta(i) * s_rate));
+    }
+  }
+  return worst;
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Duration Contract on Every Success Path: POSITION + NONE, PHASE Bounds,
+//     Stationary Trajectories, Quantized Durations & Invalid DISCRETE Steps
+// ---------------------------------------------------------------------------
+TEST(OtgScurvePvaTest, DurationContractHoldsForNonePhaseStationaryAndDiscreteResults)
+{
+  // A) POSITION + NONE keeps independent axis timing within the bounds.
+  {
+    MultiDoFInput in = two_axis_rest_to_rest();
+    in.synchronization = Synchronization::NONE;
+    const auto free = solve_multidof(in);
+    expect_duration_contract(in, free);
+    EXPECT_EQ(free.synchronization, Synchronization::NONE);
+    ASSERT_LT(free.independent_min_durations[0], free.independent_min_durations[1] - 0.5);
+    EXPECT_NEAR(free.profiles[0].duration, free.independent_min_durations[0], 1e-9);
+    EXPECT_NEAR(free.profiles[1].duration, free.independent_min_durations[1], 1e-9);
+
+    in.max_duration = 0.1;
+    const auto capped = solve_multidof(in);
+    EXPECT_FALSE(capped.ok);
+    EXPECT_EQ(capped.status, SolveStatus::INFEASIBLE);
+    in.max_duration = free.duration;  // the longest axis exactly fits
+    expect_duration_contract(in, solve_multidof(in));
+    in.max_duration = 120.0;
+
+    in.minimum_duration = 10.0;
+    const auto floored = solve_multidof(in);
+    expect_duration_contract(in, floored);
+    EXPECT_EQ(floored.synchronization, Synchronization::NONE);
+    in.minimum_duration = 0.5 * (free.independent_min_durations[0] + free.independent_min_durations[1]);
+    const auto between = solve_multidof(in);
+    expect_duration_contract(in, between);
+    EXPECT_NEAR(between.profiles[0].duration, *in.minimum_duration, 1e-9);  // raised to the floor
+    EXPECT_NEAR(between.profiles[1].duration, free.independent_min_durations[1], 1e-9);  // own time
+    in.minimum_duration.reset();
+
+    in.discretization = DurationDiscretization::DISCRETE;
+    in.dt_step = 0.1;
+    const auto quantized = solve_multidof(in);
+    expect_duration_contract(in, quantized);
+    EXPECT_NEAR(quantized.profiles[0].duration, 1.5, 1e-9);  // ceil(1.493 / 0.1) steps
+    EXPECT_NEAR(quantized.profiles[1].duration, 3.2, 1e-9);  // ceil(3.155 / 0.1) steps
+    in.max_duration = 3.15;  // below the quantized longest axis
+    EXPECT_FALSE(solve_multidof(in).ok);
+  }
+
+  // B) POSITION + PHASE: the free-duration branch honors max_duration and quantization.
+  {
+    MultiDoFInput in = two_axis_rest_to_rest();
+    in.synchronization = Synchronization::PHASE;
+    const auto phase = solve_multidof(in);
+    expect_duration_contract(in, phase);
+    EXPECT_EQ(phase.synchronization, Synchronization::PHASE);
+    in.max_duration = 0.1;
+    EXPECT_FALSE(solve_multidof(in).ok);
+    in.max_duration = 120.0;
+    in.discretization = DurationDiscretization::DISCRETE;
+    in.dt_step = 0.25;
+    const auto grid = solve_multidof(in);
+    expect_duration_contract(in, grid);
+    EXPECT_EQ(grid.synchronization, Synchronization::PHASE);
+    EXPECT_LT(phase_drift(in, grid), 1e-6);
+  }
+
+  // C) Stationary trajectories: one step when DISCRETE, never above max_duration.
+  {
+    MultiDoFInput in;
+    in.current = {{0.1, 0.0, 0.0}, {-0.2, 0.0, 0.0}};
+    in.target = in.current;
+    in.limits.assign(2, AxisLimits{});
+    for (const auto sync : {Synchronization::TIME, Synchronization::PHASE, Synchronization::NONE}) {
+      in.synchronization = sync;
+      in.discretization = DurationDiscretization::CONTINUOUS;
+      in.max_duration = 120.0;
+      const auto r = solve_multidof(in);
+      expect_duration_contract(in, r);
+      EXPECT_DOUBLE_EQ(r.duration, 0.0);
+      in.discretization = DurationDiscretization::DISCRETE;
+      in.dt_step = 0.1;
+      const auto step = solve_multidof(in);
+      expect_duration_contract(in, step);
+      EXPECT_NEAR(step.duration, 0.1, 1e-12);
+      in.max_duration = 0.01;  // below the single admissible step
+      const auto too_short = solve_multidof(in);
+      EXPECT_FALSE(too_short.ok);
+      EXPECT_NEAR(too_short.next_feasible_duration, 0.1, 1e-12);
+      in.max_duration = 120.0;
+      in.minimum_duration = 0.33;
+      const auto dwell = solve_multidof(in);
+      expect_duration_contract(in, dwell);
+      EXPECT_NEAR(dwell.duration, 0.4, 1e-9);
+      in.minimum_duration.reset();
+    }
+  }
+
+  // D) DISCRETE requires a finite positive step, in every mode and interface.
+  for (const auto iface : {ControlInterface::POSITION, ControlInterface::VELOCITY}) {
+    for (const auto sync : {Synchronization::TIME, Synchronization::PHASE, Synchronization::NONE}) {
+      for (const bool stationary : {true, false}) {
+        MultiDoFInput in = two_axis_rest_to_rest();
+        in.control_interface = iface;
+        in.synchronization = sync;
+        in.discretization = DurationDiscretization::DISCRETE;
+        if (stationary) {
+          in.target = in.current;
+        } else if (iface == ControlInterface::VELOCITY) {
+          in.target = {{0.0, 0.4, 0.0}, {0.0, 0.8, 0.0}};
+        }
+        for (const double dt : {0.0, -0.1, std::numeric_limits<double>::quiet_NaN(), kInf, -kInf}) {
+          in.dt_step = dt;
+          EXPECT_FALSE(solve_multidof(in).ok) << "dt=" << dt;
+        }
+        in.dt_step = 0.01;
+        expect_duration_contract(in, solve_multidof(in));
+        // An exact duration must lie on the step grid.
+        const auto base = solve_multidof(in);
+        in.exact_duration = base.duration + 0.105;
+        EXPECT_FALSE(solve_multidof(in).ok);
+        in.exact_duration = base.duration + 0.11;
+        expect_duration_contract(in, solve_multidof(in));
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4c. PHASE Keeps One Shared Normalized Profile Whenever Feasible (Exact Duration and
+//     Velocity Interface), Reports the TIME Fallback Otherwise
+// ---------------------------------------------------------------------------
+TEST(OtgScurvePvaTest, PhaseSynchronizationExactDurationAndVelocityProportionality)
+{
+  // A) POSITION + PHASE + exact duration preserves the straight joint-space line.
+  {
+    MultiDoFInput in = two_axis_rest_to_rest();
+    in.synchronization = Synchronization::PHASE;
+    const auto free = solve_multidof(in);
+    ASSERT_TRUE(free.ok);
+    for (const double extra : {0.0, 0.5, 2.0}) {
+      in.exact_duration = free.duration + extra;
+      const auto exact = solve_multidof(in);
+      expect_duration_contract(in, exact);
+      EXPECT_EQ(exact.synchronization, Synchronization::PHASE) << extra;
+      EXPECT_LT(phase_drift(in, exact), 1e-6) << extra;
+    }
+    // Proportional nonzero endpoint derivatives remain phase-compatible.
+    in.current = {{0.0, 0.2, 0.4}, {0.0, 0.4, 0.8}};
+    in.target = {{1.0, -0.1, 0.2}, {2.0, -0.2, 0.4}};
+    in.exact_duration.reset();
+    const auto moving = solve_multidof(in);
+    expect_duration_contract(in, moving);
+    EXPECT_EQ(moving.synchronization, Synchronization::PHASE);
+    in.exact_duration = moving.duration + 0.75;
+    const auto moving_exact = solve_multidof(in);
+    expect_duration_contract(in, moving_exact);
+    EXPECT_EQ(moving_exact.synchronization, Synchronization::PHASE);
+    EXPECT_LT(phase_drift(in, moving_exact), 1e-6);
+    // A non-collinear target cannot share one profile: the documented TIME fallback is reported.
+    in = two_axis_rest_to_rest();
+    in.synchronization = Synchronization::PHASE;
+    in.target[1].v = 0.3;
+    in.exact_duration = free.duration + 0.5;
+    const auto fallback = solve_multidof(in);
+    expect_duration_contract(in, fallback);
+    EXPECT_EQ(fallback.synchronization, Synchronization::TIME);
+    // Shorter than the shared-profile minimum but feasible with independent shapes.
+    in = two_axis_rest_to_rest();
+    in.synchronization = Synchronization::PHASE;
+    MultiDoFInput time_in = in;
+    time_in.synchronization = Synchronization::TIME;
+    const auto time_free = solve_multidof(time_in);
+    ASSERT_TRUE(time_free.ok);
+    if (time_free.duration < free.duration - 1e-3) {
+      in.exact_duration = 0.5 * (time_free.duration + free.duration);
+      const auto short_exact = solve_multidof(in);
+      expect_duration_contract(in, short_exact);
+      EXPECT_EQ(short_exact.synchronization, Synchronization::TIME);
+    }
+  }
+
+  // B) VELOCITY + PHASE keeps velocity changes (and accelerations) proportional throughout.
+  {
+    MultiDoFInput in = two_axis_rest_to_rest();
+    in.control_interface = ControlInterface::VELOCITY;
+    in.synchronization = Synchronization::PHASE;
+    in.target = {{0.0, 0.4, 0.0}, {0.0, 0.8, 0.0}};
+    const auto phase = solve_multidof(in);
+    expect_duration_contract(in, phase);
+    EXPECT_EQ(phase.synchronization, Synchronization::PHASE);
+    EXPECT_LT(phase_drift(in, phase), 1e-6);
+    MultiDoFInput time_in = in;
+    time_in.synchronization = Synchronization::TIME;
+    const auto time = solve_multidof(time_in);
+    ASSERT_TRUE(time.ok);
+    EXPECT_GT(phase_drift(in, time), 1e-3);  // TIME does not share one profile here
+    EXPECT_GE(phase.duration, time.duration - 1e-9);
+
+    // Exact and minimum durations, nonzero proportional accelerations, opposite directions:
+    // dv = (0.4, -0.8), a0 = 0.5 * dv, af = -0.25 * dv.
+    in.current = {{0.0, 0.1, 0.2}, {0.0, 0.0, -0.4}};
+    in.target = {{0.0, 0.5, -0.1}, {0.0, -0.8, 0.2}};
+    const auto moving = solve_multidof(in);
+    expect_duration_contract(in, moving);
+    EXPECT_EQ(moving.synchronization, Synchronization::PHASE);
+    EXPECT_LT(phase_drift(in, moving), 1e-6);
+    in.exact_duration = moving.duration + 1.25;
+    const auto exact = solve_multidof(in);
+    expect_duration_contract(in, exact);
+    EXPECT_EQ(exact.synchronization, Synchronization::PHASE);
+    EXPECT_LT(phase_drift(in, exact), 1e-6);
+    in.exact_duration.reset();
+    in.minimum_duration = moving.duration + 0.4;
+    in.discretization = DurationDiscretization::DISCRETE;
+    in.dt_step = 0.001;
+    const auto floored = solve_multidof(in);
+    expect_duration_contract(in, floored);
+    EXPECT_EQ(floored.synchronization, Synchronization::PHASE);
+    EXPECT_LT(phase_drift(in, floored), 1e-6);
+
+    // Endpoint accelerations that are not proportional to the velocity changes cannot share
+    // one profile: the result reports TIME instead of claiming PHASE.
+    in.minimum_duration.reset();
+    in.discretization = DurationDiscretization::CONTINUOUS;
+    in.target[1].a = 0.5;
+    const auto fallback = solve_multidof(in);
+    expect_duration_contract(in, fallback);
+    EXPECT_EQ(fallback.synchronization, Synchronization::TIME);
+    // No shared profile within max_duration, and TIME is not shorter here: rejected.
+    in.target[1].a = 0.2;
+    in.max_duration = 0.01;
+    EXPECT_FALSE(solve_multidof(in).ok);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4d. Fixed-Duration Velocity Transitions With Nonzero Initial and Final Acceleration
+// ---------------------------------------------------------------------------
+TEST(OtgScurvePvaTest, VelocityStretchWithNonzeroInitialAndFinalAcceleration)
+{
+  // A) Audit reproducer: (0, 0) -> (1, 0.5) stretched from the 1.3125 s minimum to 10 s.
+  {
+    AxisLimits lim{-kInf, kInf, -2.0, 2.0, -1.0, 1.0, 2.0};
+    const AxisState s0{0.0, 0.0, 0.0};
+    AxisProfile min_p;
+    ASSERT_TRUE(solve_axis_velocity_min_time(s0, 1.0, 0.5, lim, min_p));
+    EXPECT_NEAR(min_p.duration, 1.3125, 1e-9);
+    AxisProfile p;
+    ASSERT_TRUE(solve_axis_velocity_at_duration(s0, 1.0, 0.5, lim, 10.0, p));
+    EXPECT_NEAR(p.duration, 10.0, 1e-9);
+    verify_axis_profile_strict(p, s0, {0.0, 1.0, 0.5}, lim, false);
+  }
+
+  // B) Deterministic matrix of signs, including negative initial and final accelerations.
+  {
+    AxisLimits lim{-kInf, kInf, -2.0, 2.5, -1.5, 1.2, 3.0};
+    int solved = 0;
+    for (const double a0 : {-0.9, -0.4, 0.0, 0.5, 1.0}) {
+      for (const double af : {-1.1, -0.3, 0.0, 0.6, 1.1}) {
+        for (const double dv : {-1.2, -0.2, 0.0, 0.3, 1.4}) {
+          const AxisState s0{0.0, 0.1, a0};
+          const double vf = s0.v + dv;
+          AxisProfile min_p;
+          if (!solve_axis_velocity_min_time(s0, vf, af, lim, min_p)) {
+            continue;
+          }
+          for (const double extra : {1e-3, 0.05, 0.7, 4.0, 25.0}) {
+            const double T = min_p.duration + extra;
+            // Starting or ending with acceleration a forces a velocity swing of a^2 / (2 j)
+            // once the profile is long enough to bring a through zero.
+            const double j = lim.j_max;
+            const bool forced =
+              (a0 > 0.0 && T >= a0 / j && s0.v + a0 * a0 / (2 * j) > lim.v_max) ||
+              (a0 < 0.0 && T >= -a0 / j && s0.v - a0 * a0 / (2 * j) < lim.v_min) ||
+              (af > 0.0 && T >= af / j && vf - af * af / (2 * j) < lim.v_min) ||
+              (af < 0.0 && T >= -af / j && vf + af * af / (2 * j) > lim.v_max);
+            AxisProfile p;
+            const bool ok = solve_axis_velocity_at_duration(s0, vf, af, lim, T, p);
+            if (forced) {
+              EXPECT_FALSE(ok) << "a0=" << a0 << " af=" << af << " dv=" << dv << " T=" << T;
+              continue;
+            }
+            // Reachable velocity changes form an interval bounded by the acceleration
+            // envelopes (full-jerk ramps to the highest/lowest admissible plateau); a target
+            // outside it is a genuine blocked duration.
+            auto plateau_dv = [&](double a1) {
+              const double r0 = std::abs(a1 - a0) / j;
+              const double r2 = std::abs(af - a1) / j;
+              return 0.5 * (a0 + a1) * r0 + a1 * (T - r0 - r2) + 0.5 * (a1 + af) * r2;
+            };
+            const double hi = plateau_dv(std::min(lim.a_max, 0.5 * (j * T + a0 + af)));
+            const double lo = plateau_dv(std::max(lim.a_min, 0.5 * (a0 + af - j * T)));
+            if (dv < lo - 1e-7 || dv > hi + 1e-7) {
+              EXPECT_FALSE(ok);
+              continue;
+            }
+            ASSERT_TRUE(ok) << "a0=" << a0 << " af=" << af << " dv=" << dv << " T=" << T;
+            ++solved;
+            EXPECT_NEAR(p.duration, T, 1e-9);
+            verify_axis_profile_strict(p, s0, {0.0, vf, af}, lim, false);
+          }
+        }
+      }
+    }
+    EXPECT_GT(solved, 400);
+
+    // Starting near v_max while still accelerating: the minimum-time transition never brings
+    // the acceleration through zero, but any 2 s profile must, overshooting v_max.
+    const AxisLimits tight{-kInf, kInf, -2.0, 2.0, -1.5, 1.2, 3.0};
+    const AxisState fast{0.0, 1.9, 1.0};
+    AxisProfile fast_min, fast_long;
+    ASSERT_TRUE(solve_axis_velocity_min_time(fast, 1.95, 1.0, tight, fast_min));
+    EXPECT_FALSE(solve_axis_velocity_at_duration(fast, 1.95, 1.0, tight, 2.0, fast_long));
+  }
+
+  // C) Synchronized VELOCITY + TIME with nonzero target accelerations and a long minimum.
+  {
+    MultiDoFInput in;
+    in.control_interface = ControlInterface::VELOCITY;
+    in.current = {{0.0, 0.0, 0.0}, {0.0, 0.3, -0.2}, {0.0, -0.4, 0.3}};
+    in.target = {{0.0, 1.0, 0.5}, {0.0, -0.5, -0.4}, {0.0, 0.2, 0.6}};
+    in.limits.assign(3, {-kInf, kInf, -2.0, 2.0, -1.0, 1.0, 2.0});
+    in.minimum_duration = 10.0;
+    expect_duration_contract(in, solve_multidof(in));
+    in.synchronization = Synchronization::NONE;
+    expect_duration_contract(in, solve_multidof(in));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 5. JointPVASolver: Single-Segment API, Free-Duration Stage B2 Optimization,
 //    Partial Pinning, Actual Sampled-Trajectory Waypoint Audit & Cancellation

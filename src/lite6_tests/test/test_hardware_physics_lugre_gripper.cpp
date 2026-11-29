@@ -483,8 +483,14 @@ TEST(HardwarePhysicsTest, MuJoCoGripperDriveFaultsQueueAndPhysicalGrasp)
     EXPECT_EQ(st_ok.state, GripperState::STOPPED);
   }
 
-  // G) Stale command age (> 250 ms between service enqueue and physics consumption) triggers FAULT.
-  {
+  // G) Stale command age (> 250 ms between service enqueue and physics consumption) triggers FAULT
+  //    and reports the expiry, not a travel timeout; the next fresh command clears the cause.
+  auto is_stale_fault_detail = [](const std::string & detail) {
+    return detail.find("expired") != std::string::npos &&
+           detail.find("250 ms") != std::string::npos &&
+           detail.find("Travel timed out") == std::string::npos;
+  };
+  auto queue_stale_close = [&]() {
     const int64_t now0 = steady_now_ns();
     gripper.step(now0, now0);
     auto r_stale = send_cmd(GripperCmd::Request::CLOSE, 0.0, false);
@@ -496,7 +502,23 @@ TEST(HardwarePhysicsTest, MuJoCoGripperDriveFaultsQueueAndPhysicalGrasp)
     ASSERT_TRUE(wait_state(
       [](const GripperState & s) { return s.state == GripperState::FAULT; },
       std::chrono::milliseconds(500), true));
-    EXPECT_EQ(get_state().last_cmd_result, GripperState::CMD_RES_FAULT);
+    const auto st = get_state();
+    EXPECT_EQ(st.applied_sequence, r_stale->sequence);
+    EXPECT_EQ(st.last_cmd_result, GripperState::CMD_RES_FAULT);
+    EXPECT_DOUBLE_EQ(st.effort, 0.0);
+    EXPECT_TRUE(is_stale_fault_detail(st.detail)) << st.detail;
+  };
+  {
+    queue_stale_close();
+    // A fresh command recovers from the stale-command FAULT; no stale cause lingers.
+    auto r_open = send_cmd(GripperCmd::Request::OPEN);
+    ASSERT_TRUE(r_open && r_open->accepted);
+    advance_sim(0.8);
+    const auto st = get_state();
+    EXPECT_EQ(st.state, GripperState::OPEN);
+    EXPECT_EQ(st.applied_sequence, r_open->sequence);
+    EXPECT_EQ(st.last_cmd_result, GripperState::CMD_RES_SUCCEEDED);
+    EXPECT_EQ(st.detail, "Open");
   }
 
   // H) Obstructed travel_timeout (8.0 s sim time) triggers FAULT & shuts off motor drive.
@@ -534,6 +556,20 @@ TEST(HardwarePhysicsTest, MuJoCoGripperDriveFaultsQueueAndPhysicalGrasp)
       std::chrono::milliseconds(500), true));
     EXPECT_EQ(get_state().last_cmd_result, GripperState::CMD_RES_FAULT);
     EXPECT_DOUBLE_EQ(get_state().effort, 0.0);
+    EXPECT_EQ(get_state().applied_sequence, r_obstruct->sequence);
+    EXPECT_EQ(
+      get_state().detail, "Travel timed out; motor drive off. Check obstruction, then retry");
+
+    // STOP leaves FAULT and clears the travel-timeout cause.
+    auto r_stop = send_cmd(GripperCmd::Request::STOP);
+    ASSERT_TRUE(r_stop && r_stop->accepted);
+    advance_sim(0.05);
+    EXPECT_EQ(get_state().state, GripperState::STOPPED);
+    EXPECT_EQ(get_state().last_cmd_result, GripperState::CMD_RES_STOPPED);
+    EXPECT_EQ(get_state().detail, "Stopped; motor drive off");
+
+    // A later stale command reports its own cause rather than the earlier travel timeout.
+    queue_stale_close();
   }
 
   // I) Physical cylinder grasp, grasp-loss recovery (GRASPED -> CLOSING -> CLOSED),

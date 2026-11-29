@@ -47,6 +47,7 @@ add_library(studio_planner_core SHARED
   src/topp_jerk_solver.cpp
   src/cartesian_collocation_solver.cpp
   src/program_compiler.cpp
+  src/execution_tracking.cpp
 )
 target_include_directories(studio_planner_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -457,6 +457,11 @@ controller_interface::CallbackReturn Lite6CTCController::on_activate(const rclcp
   recovery_bias_elapsed_ = 0.0;
   recovery_bias_init_.setZero();
   clear_estop_reason();
+  // The finished-goal record starts empty for each activation (RT is not running here).
+  finished_trajectory_latched_ = false;
+  finished_trajectory_id_.fill(0);
+  finished_on_splice_tail_ = false;
+  finished_splice_switch_time_ = builtin_interfaces::msg::Duration{};
 
   for (size_t i = 0; i < n; ++i) {
     double initial_pos = state_interfaces_[i].get_value();
@@ -1013,6 +1018,7 @@ controller_interface::return_type Lite6CTCController::update_and_write_commands(
   transition_last_tau_ = tau_applied_prev_;
   // No success is published until this cycle's feedback and command writes pass.
   finish_trajectory_cycle(dt);
+  latch_finished_rigid_trajectory();
   finish_impedance_trajectory_cycle(dt);
 
   // 6. Write this cycle's actual reference directly to the shared-memory register.
@@ -1031,6 +1037,8 @@ controller_interface::return_type Lite6CTCController::update_and_write_commands(
 
 void Lite6CTCController::publish_controller_status_rt(const rclcpp::Time & stamp)
 {
+  // Also covers terminal results stored on early-return failure paths.
+  latch_finished_rigid_trajectory();
   if (!rt_status_pub_ || !rt_status_pub_->trylock()) {
     return;
   }
@@ -1060,6 +1068,9 @@ void Lite6CTCController::publish_controller_status_rt(const rclcpp::Time & stamp
   status.last_cmd_code = last_cmd_code_;
   status.last_cmd_result = last_cmd_result_;
   status.rigid_trajectory_active = rigid_trajectory_active() || rigid_cancel_braking_;
+  status.finished_trajectory_id = finished_trajectory_id_;
+  status.finished_trajectory_on_splice_tail = finished_on_splice_tail_;
+  status.finished_trajectory_splice_switch_time = finished_splice_switch_time_;
   status.payload_mass = payload_mass_;
   status.payload_com_tcp = payload_com_tcp_;
   rt_status_pub_->unlockAndPublish();

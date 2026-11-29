@@ -44,9 +44,16 @@ private:
     uint8_t action = 0;
     double max_force_override = 0.0;
   };
+  // Why the drive entered FAULT; cleared whenever the drive leaves FAULT.
+  enum class FaultCause : uint8_t {
+    NONE = 0,
+    STALE_COMMAND = 1,   // command waited longer than the admission age before physics applied it
+    TRAVEL_TIMEOUT = 2   // no endpoint or confirmed grasp within travel_timeout
+  };
   struct Snapshot {
     Feedback feedback;
     uint8_t state = State::BLOCKED;
+    FaultCause fault_cause = FaultCause::NONE;
     bool ready = false;
     uint64_t sequence = 0;
     double effort = 0.0;
@@ -54,6 +61,8 @@ private:
     uint8_t last_cmd_result = State::CMD_RES_NONE;
     double max_force = 0.0;
   };
+  // Removes motor drive and enters `state`; a FAULT records its cause.
+  void stop_drive(uint8_t state, FaultCause cause = FaultCause::NONE);
   struct Channel {
     std::mutex service_mutex;
     detail::SpscQueue<Command, 32> commands;
@@ -66,7 +75,6 @@ private:
     std::atomic<uint32_t> inflight_callbacks{0};
     std::atomic<uint64_t> sequence{0};
   };
-  void stop_drive(uint8_t state);
   int grasp_contact();
   void publish(bool ready);
   mjModel * model_ = nullptr;

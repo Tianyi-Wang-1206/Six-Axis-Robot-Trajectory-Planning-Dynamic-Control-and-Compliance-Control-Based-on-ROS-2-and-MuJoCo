@@ -35,6 +35,27 @@ _DOMAIN_SEQUENCE = itertools.count()
 PRESET3_KEY = "3. Horizontal Cartesian Path Blending (Stop-and-Go vs Smooth)"
 PRESET4_KEY = "4. Compliant Stack & Side-Grasp Arc (300 g Objects)"
 
+# Studio states into which progress may intentionally reset (completed STOP, CLEAR_PROGRAM,
+# E-STOP, FAULT), and states from which a new RUN or STEP restarts at 0 %.
+_PROGRESS_RESET_TARGETS = {
+    StudioState.STATE_IDLE, StudioState.STATE_COMPILED_READY,
+    StudioState.STATE_ESTOP, StudioState.STATE_FAULT,
+}
+_PROGRESS_RESTART_SOURCES = {StudioState.STATE_IDLE, StudioState.STATE_COMPILED_READY}
+
+
+def progress_decreases(trace):
+    """Return (unexpected, expected_resets) total-progress decreases in a StudioState trace."""
+    unexpected, resets = [], []
+    for prev, cur in zip(trace, trace[1:]):
+        if cur["total"] < prev["total"] - 1e-6:
+            entry = {"from": prev, "to": cur}
+            if cur["state"] in _PROGRESS_RESET_TARGETS or prev["state"] in _PROGRESS_RESTART_SOURCES:
+                resets.append(entry)
+            else:
+                unexpected.append(entry)
+    return unexpected, resets
+
 
 def _unlink_shm_all():
     lib = shm_client._LIB
@@ -64,6 +85,7 @@ class StudioHilHarness:
         self.gripper_state_transitions = []
         self.observed_payloads = []
         self.max_cart_pos_err = 0.0
+        self.progress_trace = []
 
         desc_pkg = get_package_share_directory("lite6_description")
         self._pin_model = pin.buildModelFromUrdf(os.path.join(desc_pkg, "urdf", "lite6_arm.urdf"))
@@ -175,6 +197,11 @@ class StudioHilHarness:
     def _on_studio(self, msg: StudioState):
         record_message(self, "studio", msg)
         self.studio_state = msg
+        self.progress_trace.append({
+            "revision": int(msg.revision), "state": int(msg.state),
+            "block": int(msg.current_block_index), "block_pct": float(msg.block_progress_percent),
+            "total": float(msg.total_progress_percent), "detail": str(msg.detail),
+        })
         err_norm = float(np.linalg.norm(msg.cartesian_pos_error_m))
         if err_norm > self.max_cart_pos_err:
             self.max_cart_pos_err = err_norm
@@ -435,21 +462,27 @@ def test_studio_live_pause_resume_step_stop_and_clear(studio_hil: StudioHilHarne
     )
 
     studio_hil.path_reference = reference
-    pause_resp = studio_hil.send_cmd(StudioCommand.Request.CMD_PAUSE, reason="HIL pause test")
-    assert pause_resp.accepted, pause_resp.message
-    studio_hil.wait_until(
-        lambda: studio_hil.studio_state.state == StudioState.STATE_PAUSED,
-        timeout=12.0,
-        desc="smooth transition to STATE_PAUSED",
-    )
-    assert not studio_hil.studio_state.estop_latched
-    q_paused, dq_paused = studio_hil.read_joints()
-    assert float(np.max(np.abs(dq_paused))) < 0.015
-    # Verify geometric path preservation: paused TCP remains strictly on the z = 0.250 m plane!
-    tcp_paused = studio_hil.fk_tcp_pos(q_paused)
-    assert abs(tcp_paused[2] - 0.250) < 0.003, (
-        f"Path-preserving pause drifted off z=0.250 m plane: tcp={tcp_paused}"
-    )
+    trace_start = len(studio_hil.progress_trace)
+
+    def pause_on_path(label):
+        pause_resp = studio_hil.send_cmd(StudioCommand.Request.CMD_PAUSE, reason=f"HIL {label}")
+        assert pause_resp.accepted, pause_resp.message
+        studio_hil.wait_until(
+            lambda: studio_hil.studio_state.state == StudioState.STATE_PAUSED,
+            timeout=12.0,
+            desc=f"smooth transition to STATE_PAUSED ({label})",
+        )
+        assert not studio_hil.studio_state.estop_latched
+        q_paused, dq_paused = studio_hil.read_joints()
+        assert float(np.max(np.abs(dq_paused))) < 0.015
+        # Geometric path preservation: the paused TCP remains on the z = 0.250 m plane.
+        tcp_paused = studio_hil.fk_tcp_pos(q_paused)
+        assert abs(tcp_paused[2] - 0.250) < 0.003, (
+            f"Path-preserving pause ({label}) drifted off z=0.250 m plane: tcp={tcp_paused}"
+        )
+        return int(studio_hil.studio_state.current_block_index)
+
+    paused_block = pause_on_path("first pause")
 
     # CMD_RUN must be rejected while PAUSED.
     assert not studio_hil.send_cmd(StudioCommand.Request.CMD_RUN).accepted
@@ -488,6 +521,110 @@ def test_studio_live_pause_resume_step_stop_and_clear(studio_hil: StudioHilHarne
     studio_hil.path_reference = None
     studio_hil.artifacts.write("path_audit.json", {"samples": reference.samples, "last_progress": reference.previous})
 
+    # Progress across the path-preserving PAUSE, STEP continuation and RESUME never moved
+    # backward: the stop tail and replanned remainder are reported on the block's timeline.
+    segment = studio_hil.progress_trace[trace_start:]
+    unexpected, resets = progress_decreases(segment)
+    audit = {"pause_step_resume": {
+        "messages": len(segment), "unexpected_decreases": unexpected, "resets": resets,
+        "paused_block": paused_block,
+    }}
+    studio_hil.artifacts.write("progress_audit.json", audit)
+    assert not unexpected, f"Backward progress during pause/step/resume: {unexpected[:3]}"
+    assert not resets, f"Unexpected progress reset during pause/step/resume: {resets[:3]}"
+    assert any(m["state"] == StudioState.STATE_PAUSED and m["block"] == paused_block for m in segment)
+
+    # Repeated PAUSE/RESUME on the same block, including a PAUSE sent right after RESUME (before
+    # the replanned remainder moves), then STEP to the end. At speed a stop may use the documented
+    # cancel-braking fallback instead of a path-preserving tail, so only progress is audited here.
+    studio_hil.wait_until(
+        lambda: studio_hil.studio_state.state == StudioState.STATE_COMPILED_READY,
+        timeout=5.0, desc="COMPILED_READY before repeated pause/resume",
+    )
+    assert studio_hil.send_cmd(StudioCommand.Request.CMD_RUN).accepted
+    studio_hil.wait_until(
+        lambda: studio_hil.studio_state.state == StudioState.STATE_RUNNING
+        and studio_hil.studio_state.total_progress_percent > 58.0,
+        timeout=30.0, desc="inside Loop 2 again for repeated pause/resume",
+    )
+    repeat_start = len(studio_hil.progress_trace)
+
+    def pause_and_settle(label):
+        resp = studio_hil.send_cmd(StudioCommand.Request.CMD_PAUSE, reason=f"HIL {label}")
+        assert resp.accepted, resp.message
+        studio_hil.wait_until(
+            lambda: studio_hil.studio_state.state == StudioState.STATE_PAUSED,
+            timeout=12.0, desc=f"STATE_PAUSED ({label})",
+        )
+        assert not studio_hil.studio_state.estop_latched
+
+    def wait_stationary(label, hold=0.25):
+        # RESUME and STEP require a stationary arm; a cancel-braked stop may still be settling.
+        deadline = time.monotonic() + 6.0
+        since = None
+        while time.monotonic() < deadline:
+            studio_hil.spin_for(0.02)
+            still = (studio_hil.ctrl_status.mode == ControllerStatus.MODE_NORMAL
+                     and float(np.max(np.abs(studio_hil.read_joints()[1]))) < 0.01)
+            since = (since or time.monotonic()) if still else None
+            if since is not None and time.monotonic() - since >= hold:
+                return
+        raise AssertionError(f"Arm did not settle before {label}\n{studio_hil.dump_logs()}")
+
+    def resume():
+        wait_stationary("RESUME")
+        resp = studio_hil.send_cmd(StudioCommand.Request.CMD_RESUME)
+        assert resp.accepted, resp.message
+
+    pause_and_settle("repeat pause 1")
+    repeat_block = int(studio_hil.studio_state.current_block_index)
+    resume()
+    pause_and_settle("repeat pause 2 (immediately after resume)")
+    resume()
+    studio_hil.wait_until(
+        lambda: studio_hil.studio_state.state == StudioState.STATE_RUNNING
+        and float(np.max(np.abs(studio_hil.read_joints()[1]))) > 0.05,
+        timeout=10.0, desc="moving along the resumed remainder",
+    )
+    studio_hil.spin_for(0.8)
+    pause_and_settle("repeat pause 3 (in remainder)")
+    wait_stationary("STEP")
+    step_resp = studio_hil.send_cmd(StudioCommand.Request.CMD_STEP)
+    assert step_resp.accepted, step_resp.message
+    step_rev = int(step_resp.revision)
+    studio_hil.wait_until(
+        lambda: studio_hil.studio_state.revision > step_rev
+        and studio_hil.studio_state.state in (
+            StudioState.STATE_PAUSED, StudioState.STATE_COMPILED_READY,
+            StudioState.STATE_FAULT, StudioState.STATE_ESTOP),
+        timeout=30.0, desc="STEP completion after repeated pauses",
+    )
+    if studio_hil.studio_state.state == StudioState.STATE_PAUSED:
+        resume()
+        studio_hil.wait_until(
+            lambda: studio_hil.studio_state.state == StudioState.STATE_COMPILED_READY,
+            timeout=45.0, desc="program completion after repeated pauses",
+        )
+    assert studio_hil.studio_state.state == StudioState.STATE_COMPILED_READY, (
+        f"Repeated pause/resume ended in state {studio_hil.studio_state.state}: "
+        f"{studio_hil.studio_state.detail}"
+    )
+    repeat = studio_hil.progress_trace[repeat_start:]
+    unexpected, resets = progress_decreases(repeat)
+    audit["repeated_pause_resume"] = {
+        "messages": len(repeat), "unexpected_decreases": unexpected, "resets": resets,
+        "block": repeat_block,
+    }
+    studio_hil.artifacts.write("progress_audit.json", audit)
+    assert not unexpected, f"Backward progress during repeated pause/resume: {unexpected[:3]}"
+    assert not resets, f"Unexpected progress reset during repeated pause/resume: {resets[:3]}"
+    paused_in_block = [m for m in repeat
+                       if m["state"] == StudioState.STATE_PAUSED and m["block"] == repeat_block]
+    assert len({round(m["total"], 6) for m in paused_in_block}) >= 2, (
+        "Expected several distinct pause points inside the repeated block"
+    )
+    assert repeat[-1]["total"] == pytest.approx(100.0, abs=0.5)
+
     # Verify live mid-flight CMD_STOP (STATE_RUNNING -> STATE_STOPPING -> STATE_COMPILED_READY)
     # followed by CMD_CLEAR_PROGRAM -> STATE_IDLE!
     assert studio_hil.send_cmd(StudioCommand.Request.CMD_RUN).accepted
@@ -511,6 +648,10 @@ def test_studio_live_pause_resume_step_stop_and_clear(studio_hil: StudioHilHarne
         and studio_hil.studio_state.loaded_program_id == "",
         timeout=5.0, desc="STATE_IDLE after CMD_CLEAR_PROGRAM",
     )
+    # Over the whole test, decreases only occur at the intentional resets (new RUN, STOP).
+    unexpected, resets = progress_decreases(studio_hil.progress_trace)
+    assert not unexpected, f"Backward progress outside intentional resets: {unexpected[:3]}"
+    assert resets, "Expected the new RUN / completed STOP progress resets to be observed"
 
 
 # ---------------------------------------------------------------------------

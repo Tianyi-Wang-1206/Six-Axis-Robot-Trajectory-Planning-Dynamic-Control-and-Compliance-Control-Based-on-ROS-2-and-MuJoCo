@@ -203,7 +203,21 @@ void GripperControl::configure(const rclcpp::Node::SharedPtr & node)
       case State::OPEN: message.detail = "Open"; break;
       case State::CLOSED: message.detail = "Closed; no object grasp confirmed"; break;
       case State::GRASPED: message.detail = "Grasp estimated from sustained opposing fingertip forces"; break;
-      default: message.detail = "Travel timed out; motor drive off. Check obstruction, then retry"; break;
+      case State::FAULT:
+        switch (state.fault_cause) {
+          case FaultCause::STALE_COMMAND:
+            message.detail = "Command expired before execution (queued longer than " +
+              std::to_string(kCommandAgeNs / 1000000) + " ms); motor drive off. Resend the command";
+            break;
+          case FaultCause::TRAVEL_TIMEOUT:
+            message.detail = "Travel timed out; motor drive off. Check obstruction, then retry";
+            break;
+          default:
+            message.detail = "Fault; motor drive off";
+            break;
+        }
+        break;
+      default: message.detail = "Unknown gripper state"; break;
     }
     publisher->publish(message);
   });
@@ -231,10 +245,11 @@ bool GripperControl::finite() const
   return true;
 }
 
-void GripperControl::stop_drive(uint8_t state)
+void GripperControl::stop_drive(uint8_t state, FaultCause cause)
 {
   action_ = Service::Request::STOP;
   state_.state = state;
+  state_.fault_cause = state == State::FAULT ? cause : FaultCause::NONE;
   data_->ctrl[motor_] = state_.effort = 0;
   reference_ = (data_->qpos[qpos_[0]] - data_->qpos[qpos_[1]]) / 2;
   reference_velocity_ = elapsed_ = settled_ = grasp_time_ = lost_time_ = 0;
@@ -313,7 +328,7 @@ void GripperControl::step(int64_t boundary_ns, int64_t now_ns)
       continue;
     }
     if (now_ns - command.issued_ns > kCommandAgeNs) {
-      stop_drive(State::FAULT);
+      stop_drive(State::FAULT, FaultCause::STALE_COMMAND);
       state_.last_cmd_result = State::CMD_RES_FAULT;
       continue;
     }
@@ -395,7 +410,7 @@ void GripperControl::step(int64_t boundary_ns, int64_t now_ns)
   if (state_.state == State::OPENING || state_.state == State::CLOSING) {
     elapsed_ += dt;
     if (elapsed_ >= p.travel_timeout) {
-      stop_drive(State::FAULT);
+      stop_drive(State::FAULT, FaultCause::TRAVEL_TIMEOUT);
       state_.last_cmd_result = State::CMD_RES_FAULT;
     }
   } else {elapsed_ = 0;}

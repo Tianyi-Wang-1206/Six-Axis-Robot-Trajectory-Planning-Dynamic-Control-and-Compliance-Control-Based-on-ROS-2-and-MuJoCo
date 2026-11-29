@@ -2105,7 +2105,8 @@ ProgramCompiler::PauseSpliceStatus ProgramCompiler::plan_pause_splice(
   double t_switch_sec,
   trajectory_msgs::msg::JointTrajectory & out_tail,
   size_t & out_end_sample,
-  std::string & out_error) const
+  std::string & out_error,
+  std::vector<double> * out_source_times) const
 {
   // Share of the acceleration limit used for the initial stop-duration guess, and the 1 kHz grid.
   constexpr double kLimitShare = 0.8;
@@ -2296,6 +2297,9 @@ ProgramCompiler::PauseSpliceStatus ProgramCompiler::plan_pause_splice(
     tail.points.reserve(static_cast<size_t>(ticks) + 1);
     tail.points.push_back(pts[k_s]);  // verbatim: seamless controller switch
     tail.points.front().effort.clear();
+    std::vector<double> source_times;
+    source_times.reserve(static_cast<size_t>(ticks) + 1);
+    source_times.push_back(t_sw);
     const int64_t t0_ns = static_cast<int64_t>(pts[k_s].time_from_start.sec) * 1000000000LL +
       static_cast<int64_t>(pts[k_s].time_from_start.nanosec);
     bool ok = true;
@@ -2356,6 +2360,7 @@ ProgramCompiler::PauseSpliceStatus ProgramCompiler::plan_pause_splice(
       }
       tau_end = tau;
       tail.points.push_back(std::move(p));
+      source_times.push_back(tau);
     }
     // Full 1 kHz Cartesian confirmation on the accepted candidate.
     if (ok && check_cart) {
@@ -2388,6 +2393,9 @@ ProgramCompiler::PauseSpliceStatus ProgramCompiler::plan_pause_splice(
     }
     out_tail = std::move(tail);
     out_end_sample = std::min(n - 1, static_cast<size_t>(std::llround(tau_end / kDt)));
+    if (out_source_times != nullptr) {
+      *out_source_times = std::move(source_times);
+    }
     return PauseSpliceStatus::OK;
   }
   out_error = "No admissible path-preserving stop within joint/Cartesian limits";

@@ -70,6 +70,15 @@ uint8 last_cmd_result
 # True while a rigid FollowJointTrajectory goal retains RT trajectory ownership (including stop ramp).
 bool rigid_trajectory_active
 
+# Latched outcome of the most recently finished rigid FollowJointTrajectory goal. The RT loop
+# records it in the cycle in which that goal reaches a terminal result, so any status carrying
+# a goal's UUID here was published after that goal finished. On-tail is true iff the goal had
+# switched to an adopted SpliceJointTrajectory tail; the switch time is then that tail's
+# switch_time (zero otherwise). The UUID is all zero until a rigid goal finishes.
+uint8[16] finished_trajectory_id
+bool finished_trajectory_on_splice_tail
+builtin_interfaces/Duration finished_trajectory_splice_switch_time
+
 # Currently active known rigid payload compensation parameters.
 float64 payload_mass
 float64[3] payload_com_tcp

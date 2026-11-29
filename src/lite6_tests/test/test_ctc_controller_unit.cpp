@@ -519,6 +519,25 @@ protected:
     return false;
   }
 
+  // Pumps RT until a status names goal_id as the most recently finished rigid goal.
+  bool wait_finished_record(
+    const rclcpp_action::GoalUUID & goal_id, CS & out_status, int timeout_ms = 2000)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+      step_rt(5);
+      {
+        std::lock_guard<std::mutex> lk(status_mtx_);
+        if (has_status_ && last_status_.finished_trajectory_id == goal_id) {
+          out_status = last_status_;
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+  }
+
   void clear_estop_stationary()
   {
     dq_state_.fill(0.0);
@@ -1130,6 +1149,12 @@ TEST_F(CtcHarnessFixture, RigidTrajectoryExecutionSpliceSysIdAndEpochGuards)
     }
     ASSERT_EQ(res_fut.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
     EXPECT_EQ(res_fut.get().code, rclcpp_action::ResultCode::SUCCEEDED);
+    // The finished-goal record names this goal and its original (unspliced) completion.
+    CS finished;
+    ASSERT_TRUE(wait_finished_record(gh->get_goal_id(), finished));
+    EXPECT_FALSE(finished.finished_trajectory_on_splice_tail);
+    EXPECT_EQ(finished.finished_trajectory_splice_switch_time, builtin_interfaces::msg::Duration{});
+    EXPECT_FALSE(finished.rigid_trajectory_active);
   }
 
   // D) Mid-flight cancel braking -> ResultCode::CANCELED, controller stays in MODE_NORMAL.
@@ -1170,6 +1195,9 @@ TEST_F(CtcHarnessFixture, RigidTrajectoryExecutionSpliceSysIdAndEpochGuards)
     CS st_post;
     ASSERT_TRUE(wait_status(CS::MODE_NORMAL, st_post));
     EXPECT_EQ(st_post.mode, CS::MODE_NORMAL);
+    CS finished;
+    ASSERT_TRUE(wait_finished_record(gh->get_goal_id(), finished));
+    EXPECT_FALSE(finished.finished_trajectory_on_splice_tail);
     dq_state_.fill(0.0);
   }
 
@@ -1352,6 +1380,116 @@ TEST_F(CtcHarnessFixture, RigidTrajectoryExecutionSpliceSysIdAndEpochGuards)
     ASSERT_EQ(res_fut.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
     EXPECT_EQ(res_fut.get().code, rclcpp_action::ResultCode::SUCCEEDED);
     EXPECT_NEAR(q_state_[0], spliced_final_q0, 1e-9);
+    // SUCCEEDED alone cannot tell a tail stop from completion; the correlated record can.
+    CS finished;
+    ASSERT_TRUE(wait_finished_record(gh->get_goal_id(), finished));
+    EXPECT_TRUE(finished.finished_trajectory_on_splice_tail);
+    EXPECT_EQ(finished.finished_trajectory_splice_switch_time, valid_req->switch_time);
+  }
+
+  // E2) Closed-loop parent (out and back to its start pose) with an early adopted splice whose
+  //     reply is dropped unread: the tail stops within 0.01 rad of the parent's FINAL pose even
+  //     though almost the whole block remains, so the stopped pose cannot reveal the outcome.
+  //     The finished-goal record still reports the adopted tail and its switch time.
+  {
+    const std::array<double, 6> q0 = q_state_;
+    std::array<double, 6> q1 = q0;
+    q1[0] += 0.25;
+    auto g = make_quintic_fjt(q0, q1, 1.0);
+    const auto back = make_quintic_fjt(q1, q0, 1.0);
+    for (size_t k = 1; k < back.trajectory.points.size(); ++k) {
+      auto pt = back.trajectory.points[k];
+      pt.time_from_start = rclcpp::Duration::from_seconds(1.0 + 0.001 * static_cast<double>(k));
+      g.trajectory.points.push_back(std::move(pt));
+    }
+    auto gh_fut = fjt_cli_->async_send_goal(g);
+    auto gh = wait_goal_handle(gh_fut);
+    ASSERT_NE(gh, nullptr);
+    auto res_fut = fjt_cli_->async_get_result(gh);
+
+    size_t parent_idx = 0;
+    auto track_parent_step = [&]() {
+      const size_t idx = std::min(parent_idx, g.trajectory.points.size() - 1);
+      for (size_t j = 0; j < 6; ++j) {
+        q_state_[j] = g.trajectory.points[idx].positions[j];
+        dq_state_[j] = g.trajectory.points[idx].velocities[j];
+      }
+      ++parent_idx;
+      step_rt(1);
+    };
+    for (int k = 0; k < 20; ++k) {
+      track_parent_step();
+    }
+
+    // Quintic braking tail from the parent sample at 0.100 s to rest over 0.100 s.
+    const size_t sw_idx = 100;
+    const auto & sw_pt = g.trajectory.points[sw_idx];
+    auto req = std::make_shared<SpliceSrv::Request>();
+    req->parent_goal_id = gh->get_goal_id();
+    req->switch_time = sw_pt.time_from_start;
+    req->trajectory.joint_names = g.trajectory.joint_names;
+    {
+      const int tail_n = 100;
+      const double T = tail_n * 0.001;
+      const double q_s = sw_pt.positions[0];
+      const double v_s = sw_pt.velocities[0];
+      const double a_s = sw_pt.accelerations[0];
+      const double d = 0.5 * v_s * T + (1.0 / 12.0) * a_s * T * T;
+      const double c3 = (10.0 * d - 6.0 * v_s * T - 1.5 * a_s * T * T) / (T * T * T);
+      const double c4 = (-15.0 * d + 8.0 * v_s * T + 1.5 * a_s * T * T) / (T * T * T * T);
+      const double c5 = (6.0 * d - 3.0 * v_s * T - 0.5 * a_s * T * T) / (T * T * T * T * T);
+      for (int k = 0; k <= tail_n; ++k) {
+        const double tau = k * 0.001;
+        const double t2 = tau * tau, t3 = t2 * tau, t4 = t3 * tau, t5 = t4 * tau;
+        trajectory_msgs::msg::JointTrajectoryPoint pt = sw_pt;
+        pt.time_from_start = rclcpp::Duration::from_seconds(0.100 + tau);
+        if (k == tail_n) {
+          pt.positions[0] = q_s + d;
+          pt.velocities[0] = 0.0;
+          pt.accelerations[0] = 0.0;
+        } else if (k > 0) {
+          pt.positions[0] = q_s + v_s * tau + 0.5 * a_s * t2 + c3 * t3 + c4 * t4 + c5 * t5;
+          pt.velocities[0] = v_s + a_s * tau + 3.0 * c3 * t2 + 4.0 * c4 * t3 + 5.0 * c5 * t4;
+          pt.accelerations[0] = a_s + 6.0 * c3 * tau + 12.0 * c4 * t2 + 20.0 * c5 * t3;
+        }
+        req->trajectory.points.push_back(std::move(pt));
+      }
+    }
+    // Missing reply: submit, then discard the pending response before it can arrive.
+    auto splice_fut = splice_cli_->async_send_request(req);
+    splice_cli_->remove_pending_request(splice_fut);
+    while (parent_idx < sw_idx) {
+      track_parent_step();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));  // let the service register it
+    }
+    for (size_t k = 0; k < req->trajectory.points.size(); ++k) {
+      const auto & pt = req->trajectory.points[k];
+      for (size_t j = 0; j < 6; ++j) {
+        q_state_[j] = pt.positions[j];
+        dq_state_[j] = pt.velocities[j];
+      }
+      ASSERT_EQ(step_rt_audited(), controller_interface::return_type::OK);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline &&
+           res_fut.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready)
+    {
+      step_rt(20);
+    }
+    ASSERT_EQ(res_fut.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+    EXPECT_EQ(res_fut.get().code, rclcpp_action::ResultCode::SUCCEEDED);
+    const auto & parent_final = g.trajectory.points.back().positions;
+    double end_err = 0.0;
+    for (size_t j = 0; j < 6; ++j) {
+      end_err = std::max(end_err, std::abs(q_state_[j] - parent_final[j]));
+    }
+    EXPECT_LT(end_err, 0.01);  // indistinguishable from completion by pose
+    EXPECT_NEAR(q_state_[0], req->trajectory.points.back().positions[0], 1e-9);
+    CS finished;
+    ASSERT_TRUE(wait_finished_record(gh->get_goal_id(), finished));
+    EXPECT_TRUE(finished.finished_trajectory_on_splice_tail);
+    EXPECT_EQ(finished.finished_trajectory_splice_switch_time, req->switch_time);
+    dq_state_.fill(0.0);
   }
 
   // F) SYS_ID trajectory execution: verify tau_fric_ == 0 & integral_effort_ == 0!
