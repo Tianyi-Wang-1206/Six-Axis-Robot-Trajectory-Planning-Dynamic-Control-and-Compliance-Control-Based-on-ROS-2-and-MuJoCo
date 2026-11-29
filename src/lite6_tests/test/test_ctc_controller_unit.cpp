@@ -66,6 +66,29 @@ struct ScopedRtAllocAudit
 };
 }  // namespace
 
+#if defined(__SANITIZE_ADDRESS__)
+#define LITE6_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LITE6_TEST_ASAN 1
+#endif
+#endif
+
+#if defined(LITE6_TEST_ASAN)
+// AddressSanitizer owns malloc/new; replacing them would bypass its allocator. Its allocator
+// hooks observe every C, C++ and Eigen allocation instead, so the audit keeps working.
+#include <sanitizer/allocator_interface.h>
+namespace
+{
+void count_sanitizer_allocation(const volatile void *, size_t)
+{
+  if (g_rt_alloc_audit_enabled) { ++g_rt_alloc_count; }
+}
+void ignore_sanitizer_free(const volatile void *) {}
+[[maybe_unused]] const int g_sanitizer_hooks_installed =
+  __sanitizer_install_malloc_and_free_hooks(count_sanitizer_allocation, ignore_sanitizer_free);
+}  // namespace
+#else
 // Linux/glibc interposition also sees Eigen and shared-library C allocation paths.
 // Calling glibc's underlying entry points avoids recursion through dlsym/malloc.
 extern "C" {
@@ -156,6 +179,7 @@ __attribute__((noinline)) void operator delete(void * p, std::align_val_t) noexc
 __attribute__((noinline)) void operator delete[](void * p, std::align_val_t) noexcept { std::free(p); }
 __attribute__((noinline)) void operator delete(void * p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 __attribute__((noinline)) void operator delete[](void * p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+#endif  // LITE6_TEST_ASAN
 
 namespace
 {

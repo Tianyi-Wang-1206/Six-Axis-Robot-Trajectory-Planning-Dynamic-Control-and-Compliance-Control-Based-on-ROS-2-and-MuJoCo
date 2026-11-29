@@ -8,7 +8,6 @@ range 0..101) and LITE6_SHM_NAMESPACE.
 import ctypes
 import itertools
 import os
-import signal
 import subprocess
 import time
 import uuid
@@ -18,6 +17,7 @@ import pinocchio as pin
 import pytest
 import rclpy
 from ament_index_python.packages import get_package_share_directory
+from diagnostic_msgs.msg import DiagnosticArray
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -27,7 +27,10 @@ from lite6_interfaces.msg import CompileDiagnostic, ControllerStatus, GripperSta
 from lite6_interfaces.srv import CompileProgram, StudioCommand
 from lite6_studio_hmi.dsl_examples import PRESET_PROGRAMS
 
-from hil_support import (prepare_harness, read_objects, record_sample, record_message, shutdown_harness, ReferencePath)
+from hil_support import (
+    ReferencePath, check_safety_invariants, prepare_harness, read_objects, record_message,
+    record_sample, shutdown_harness,
+)
 
 pytestmark = pytest.mark.hil
 _DOMAIN_SEQUENCE = itertools.count()
@@ -165,6 +168,13 @@ class StudioHilHarness:
         self.node.create_subscription(StudioState, "/studio/state", self._on_studio, state_qos)
         self.node.create_subscription(ControllerStatus, "/ctc_controller/status", self._on_ctrl, 10)
         self.node.create_subscription(GripperState, "/gripper/state", self._on_gripper, 10)
+        diag_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST, depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE,
+        )
+        self.node.create_subscription(
+            DiagnosticArray, "/simulation/diagnostics",
+            lambda msg: record_message(self, "diagnostics", msg), diag_qos)
 
         self.compile_cli = self.node.create_client(CompileProgram, "/studio/compile")
         self.cmd_cli = self.node.create_client(StudioCommand, "/studio/command")
@@ -295,6 +305,10 @@ def studio_hil(request):
         record_sample(harness)
         harness.artifacts.write("isolation.json", {"domain": domain, "namespace": shm_ns})
         yield harness
+        # Only a passed test is additionally held to the safety invariants; a failed one keeps
+        # its original failure as the reported cause (the events are archived either way).
+        call = getattr(request.node, "rep_call", None)
+        check_safety_invariants(harness, request, enforce=call is not None and call.passed)
     finally:
         harness.stop()
 
@@ -657,6 +671,7 @@ def test_studio_live_pause_resume_step_stop_and_clear(studio_hil: StudioHilHarne
 # ---------------------------------------------------------------------------
 # 4. Self-Contained Optimistic Epoch/Revision Guards, Mid-Flight E-STOP & Recovery
 # ---------------------------------------------------------------------------
+@pytest.mark.expects_estop
 def test_studio_optimistic_guards_mid_run_estop_and_recovery(studio_hil: StudioHilHarness):
     # Self-contained program compilation so `-k estop` runs completely standalone!
     estop_script = (

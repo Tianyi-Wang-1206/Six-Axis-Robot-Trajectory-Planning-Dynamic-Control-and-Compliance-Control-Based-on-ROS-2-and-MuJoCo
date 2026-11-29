@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -17,10 +18,24 @@ import numpy as np
 import pinocchio as pin
 import rclpy
 from ament_index_python.packages import get_package_prefix
+from diagnostic_msgs.msg import DiagnosticStatus
 from scipy.spatial import cKDTree
 from rosidl_runtime_py.convert import message_to_ordereddict
 
 import lite6_shm_client as shm_client
+from lite6_interfaces.msg import ControllerStatus, StudioState, SupervisorState
+
+# Backend log lines that indicate a crash or memory error rather than a handled failure.
+CRASH_SIGNATURES = re.compile(
+    r"Segmentation fault|core dumped|terminate called|Aborted \(core|AddressSanitizer|"
+    r"LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:|double free|free\(\): invalid|"
+    r"stack smashing detected|buffer overflow detected|"
+    r"Traceback \(most recent call last\)")
+# ros2 launch reports every child exit; the harness stops children with SIGINT (-2).
+LAUNCH_CHILD_EXIT = re.compile(r"process has died \[pid (\d+), exit code (-?\d+)")
+ALLOWED_LAUNCH_CHILD_EXIT_CODES = {0, -2}
+# Safety states that a live test must not enter unless it is marked to expect them.
+ESTOP_EVENT_KINDS = {"controller_estop", "supervisor_estop", "studio_estop"}
 
 
 class Artifacts:
@@ -183,6 +198,51 @@ def record_sample(harness):
         reference.check(record["block"], q, pose.translation, pose.rotation)
 
 
+def track_safety(harness, topic, message):
+    """Record transitions into E-STOP/FAULT states and simulation ERROR diagnostics after boot."""
+    if not getattr(harness, "_booted", False):
+        return
+    label, detail = None, ""
+    if topic == "controller" and message.mode == ControllerStatus.MODE_ESTOP:
+        label, detail = "controller_estop", f"estop_reason={message.estop_reason}"
+    elif topic == "supervisor" and message.mode == SupervisorState.MODE_ESTOP:
+        label, detail = "supervisor_estop", message.detail
+    elif topic == "studio" and message.state == StudioState.STATE_ESTOP:
+        label, detail = "studio_estop", message.detail
+    elif topic == "studio" and message.state == StudioState.STATE_FAULT:
+        label, detail = "studio_fault", message.detail
+    elif topic == "diagnostics":
+        errors = [status.message for status in message.status
+                  if status.level == DiagnosticStatus.ERROR]
+        if errors:
+            label, detail = "simulation_diagnostics_error", "; ".join(errors)
+    active = harness.__dict__.setdefault("_safety_state", {})
+    if label != active.get(topic):
+        active[topic] = label
+        if label is not None:
+            harness.__dict__.setdefault("safety_events", []).append({
+                "steady_ns": time.monotonic_ns(), "topic": topic, "kind": label,
+                "detail": detail[:500]})
+
+
+def check_safety_invariants(harness, request, enforce=True):
+    """Fail a passed live test that entered an E-STOP/FAULT it did not declare.
+
+    ``@pytest.mark.expects_estop`` exempts deliberate E-STOP scenarios. A studio FAULT or an
+    ERROR from /simulation/diagnostics is never expected by the live suites.
+    """
+    allowed = set(ESTOP_EVENT_KINDS) if request.node.get_closest_marker("expects_estop") else set()
+    events = getattr(harness, "safety_events", [])
+    unexpected = [event for event in events if event["kind"] not in allowed]
+    harness.artifacts.write("safety_events.json", {
+        "allowed": sorted(allowed), "events": events, "unexpected": unexpected,
+        "enforced": enforce})
+    if enforce:
+        assert not unexpected, (
+            "Unexpected safety events during the live test (see safety_events.json): " +
+            json.dumps(unexpected[:5]))
+
+
 def record_message(harness, topic, message):
     """Retain full middleware observations, including during incomplete/failed startup."""
     def serializable(value):
@@ -199,6 +259,7 @@ def record_message(harness, topic, message):
         "message": serializable(message_to_ordereddict(message)),
     }, allow_nan=False) + "\n")
     harness.message_file.flush()
+    track_safety(harness, topic, message)
 
 
 def prepare_harness(harness, request):
@@ -211,6 +272,7 @@ def prepare_harness(harness, request):
     harness._prev_ros_log_dir = os.environ.get("ROS_LOG_DIR")
     os.environ["ROS_LOG_DIR"] = str(harness.artifacts.path / "ros")
     harness.observations = []
+    harness.safety_events = []
     harness.path_reference = None
     harness.trace_file = open(harness.artifacts.path / "telemetry.jsonl", "w", encoding="utf-8")
     harness.message_file = open(harness.artifacts.path / "state_messages.jsonl", "w", encoding="utf-8")
@@ -229,7 +291,9 @@ def group_members(pgid):
 
 
 def stop_process_group(process):
+    """Stop a managed process group; return the last signal that had to be sent (or None)."""
     pgid = process.pid  # All managed processes start a new session; valid even after leader exits.
+    sent = None
     for sig, timeout in ((signal.SIGINT, 8), (signal.SIGTERM, 2), (signal.SIGKILL, 2)):
         if not group_members(pgid):
             break
@@ -237,6 +301,7 @@ def stop_process_group(process):
             os.killpg(pgid, sig)
         except ProcessLookupError:
             break
+        sent = sig
         end = time.monotonic() + timeout
         while group_members(pgid) and time.monotonic() < end:
             process.poll()
@@ -250,6 +315,26 @@ def stop_process_group(process):
         except ChildProcessError:
             break
     assert not group_members(pgid), f"Leaked process group {pgid}: {group_members(pgid)}"
+    return sent
+
+
+def scan_backend_logs(directory):
+    """Return crash signatures and abnormal ros2-launch child exits found in backend logs."""
+    findings = []
+    paths = sorted(pathlib.Path(directory).glob("*.log")) + sorted(
+        pathlib.Path(directory).glob("ros/**/*.log"))
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if CRASH_SIGNATURES.search(line):
+                findings.append(f"{path.name}:{number}: {line.strip()[:240]}")
+            exit_match = LAUNCH_CHILD_EXIT.search(line)
+            if exit_match and int(exit_match.group(2)) not in ALLOWED_LAUNCH_CHILD_EXIT_CODES:
+                findings.append(f"{path.name}:{number}: abnormal child exit: {line.strip()[:240]}")
+    return findings
 
 
 def shutdown_harness(harness):
@@ -275,8 +360,19 @@ def shutdown_harness(harness):
     processes = getattr(harness, "procs", [])
     if getattr(harness, "proc", None) is not None:
         processes = [("studio_bringup", harness.proc)]
+    termination = {}
     for name, process in reversed(processes):
-        attempt(f"stop {name}", lambda p=process: stop_process_group(p))
+        def stop(p=process, n=name):
+            termination[n] = stop_process_group(p)
+        attempt(f"stop {name}", stop)
+    for name, process in processes:
+        # Escalating beyond SIGINT means the node ignored a normal shutdown request; a nonzero
+        # status means it crashed or exited with an error (the spawner exits 0 after loading).
+        sent = termination.get(name)
+        if sent in (signal.SIGTERM, signal.SIGKILL):
+            errors.append(f"{name} required {signal.Signals(sent).name} to stop")
+        if process.returncode not in (0, None):
+            errors.append(f"{name} exited with status {process.returncode}")
     lib = shm_client._LIB
     lib.lite6_shm_unlink_region.argtypes = [ctypes.c_char_p]
     lib.lite6_shm_unlink_region.restype = ctypes.c_int
@@ -291,9 +387,15 @@ def shutdown_harness(harness):
         attempt("close launch log", harness._log_file.close)
     attempt("close trace", harness.trace_file.close)
     attempt("close messages", harness.message_file.close)
+    crash_findings = scan_backend_logs(harness.artifacts.path)
+    if crash_findings:
+        errors.append("Backend crash signatures: " + " | ".join(crash_findings[:5]))
     harness.artifacts.write("cleanup.json", {
         "errors": errors, "remaining_shm": [str(p) for p in remaining],
+        "crash_findings": crash_findings,
         "processes": [{"name": name, "pid": process.pid, "returncode": process.returncode,
+                       "terminated_by": (signal.Signals(termination[name]).name
+                                         if termination.get(name) else None),
                        "remaining_group": group_members(process.pid)} for name, process in processes],
     })
     for key, previous in (("ROS_DOMAIN_ID", harness._prev_domain), ("LITE6_SHM_NAMESPACE", harness._prev_shm_ns), ("ROS_LOG_DIR", harness._prev_ros_log_dir)):

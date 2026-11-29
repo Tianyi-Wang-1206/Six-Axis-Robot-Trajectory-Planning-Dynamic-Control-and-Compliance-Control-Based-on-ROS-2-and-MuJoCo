@@ -31,6 +31,9 @@
   <test_depend>lite6_planner</test_depend>
   <test_depend>lite6_studio_planner</test_depend>
   <test_depend>lite6_bringup</test_depend>
+  <test_depend>launch</test_depend>
+  <test_depend>launch_ros</test_depend>
+  <test_depend>python3-pytest-cov</test_depend>
   <test_depend>lite6_hmi</test_depend>
   <test_depend>lite6_studio_hmi</test_depend>
   <test_depend>pinocchio</test_depend>

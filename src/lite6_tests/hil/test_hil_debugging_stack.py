@@ -18,7 +18,6 @@ import itertools
 import mmap
 import os
 import re
-import signal
 import struct
 import subprocess
 import time
@@ -56,7 +55,10 @@ from lite6_interfaces.srv import (
     SupervisorCommand,
 )
 
-from hil_support import (prepare_harness, read_objects, record_sample, record_message, shutdown_harness, ReferencePath)
+from hil_support import (
+    check_safety_invariants, prepare_harness, read_objects, record_message, record_sample,
+    shutdown_harness,
+)
 
 pytestmark = pytest.mark.hil
 _DOMAIN_SEQUENCE = itertools.count()
@@ -527,6 +529,10 @@ def debug_hil(request):
         record_sample(harness)
         harness.artifacts.write("isolation.json", {"domain": domain, "namespace": shm_ns})
         yield harness
+        # Only a passed test is additionally held to the safety invariants; a failed one keeps
+        # its original failure as the reported cause (the events are archived either way).
+        call = getattr(request.node, "rep_call", None)
+        check_safety_invariants(harness, request, enforce=call is not None and call.passed)
     finally:
         harness.stop()
 
@@ -797,6 +803,7 @@ def test_compliance_modes_and_live_mouse_perturbation(debug_hil: DebuggingHilHar
 # 4. Physical Cylinder Grasp, Payload, Arm-ESTOP/Gripper Decoupling,
 #    Mid-Motion Action Cancel (Stays NORMAL) & Mid-Motion E-STOP + Recovery
 # ---------------------------------------------------------------------------
+@pytest.mark.expects_estop
 def test_physical_cylinder_grasp_payload_cancel_and_estop(debug_hil: DebuggingHilHarness):
     # Open gripper and move above cylinder at [0.24, -0.15].
     assert debug_hil.call_gripper(GripperCommand.Request.OPEN).accepted

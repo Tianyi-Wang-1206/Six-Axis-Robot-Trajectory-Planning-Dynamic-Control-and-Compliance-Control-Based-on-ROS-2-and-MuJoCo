@@ -25,7 +25,6 @@ import xml.etree.ElementTree as ET
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import numpy as np
 import pytest
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -54,7 +53,7 @@ from lite6_interfaces.srv import (
     StudioCommand,
     SupervisorCommand,
 )
-from lite6_studio_hmi.code_editor import CodeEditor, Lite6ScriptHighlighter
+from lite6_studio_hmi.code_editor import CodeEditor
 from lite6_studio_hmi.studio_ros_client import StudioRosWorker
 from lite6_studio_hmi.studio_window import (
     StudioMainWindow,

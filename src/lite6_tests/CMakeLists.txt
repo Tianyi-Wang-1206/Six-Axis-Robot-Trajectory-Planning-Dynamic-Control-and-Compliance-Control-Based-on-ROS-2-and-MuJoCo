@@ -193,6 +193,12 @@ if(BUILD_TESTING)
     pytest/test_hmi_and_config_parity.py
     TIMEOUT 180
   )
+
+  # 10. Tier-2 Bringup Launch Contracts & Self-Tests of the V&V Result/Hygiene/Coverage Tooling
+  ament_add_pytest_test(test_launch_and_tooling
+    pytest/test_launch_and_tooling.py
+    TIMEOUT 180
+  )
 endif()
 
 ament_package()

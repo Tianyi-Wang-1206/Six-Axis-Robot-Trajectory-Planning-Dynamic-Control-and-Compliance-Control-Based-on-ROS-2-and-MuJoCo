@@ -23,6 +23,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -1291,6 +1292,234 @@ TEST_F(DslCompilerSpliceFixture, StandaloneCompilerApisSingleMotionVerifyBridgeA
       EXPECT_NEAR(replanned.start_joints[j], q_deflected[j], 1e-4);
       EXPECT_NEAR(replanned.end_joints[j], orig.blocks.front().end_joints[j], 1e-3);
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. DSL Diagnostic Contract Table: Every Malformed Program Reports the Exact First Error
+//    Code, Stage, Line and Message, With Well-Formed Locations on Every Diagnostic
+// ---------------------------------------------------------------------------
+struct DiagnosticCase
+{
+  const char * label;
+  std::string source;
+  const char * code;
+  uint8_t stage;
+  int line;
+  const char * fragment;
+};
+
+TEST(DslDiagnosticContractTest, EveryMalformedProgramReportsExactFirstError)
+{
+  const std::string pose = "Pose(xyz=[0.24, 0.0, 0.2], rpy=[3.14159, 0.0, 0.0])";
+  const std::string point = "point(p=[0,0,0,0,0,0], dt=0.5)";
+  const std::string gains = "kt=200, dt=0.8, kr=10, dr=0.8";
+  const std::string inner = "{ MoveL(" + pose + ") }";
+  constexpr uint8_t LEX = D::STAGE_LEX_SYNTAX;
+  constexpr uint8_t SEM = D::STAGE_SEMANTIC;
+  std::string many_waypoints = "MovePVA(space=JOINT) {\n";
+  for (size_t i = 0; i <= DSLParser::kMaxPvaWaypointsPerStatement; ++i) {
+    many_waypoints += "  " + point + "\n";
+  }
+  many_waypoints += "}\n";
+
+  const std::vector<DiagnosticCase> cases = {
+    // Lexer and token budgets.
+    {"empty", "# only a comment\n\n", "ERR_EMPTY_PROGRAM", SEM, 1, ""},
+    {"unexpected char", "Wait(0.5) $\n", "ERR_UNEXPECTED_CHAR", LEX, 1, ""},
+    {"non-finite number", "Wait(1e999)\n", "ERR_INVALID_NUMBER", LEX, 1, ""},
+    {"overlong number", "Wait(1." + std::string(DSLParser::kMaxTokenLength + 8, '0') + ")\n",
+      "ERR_INVALID_NUMBER", LEX, 1, "maximum token length"},
+    {"token budget", std::string(DSLParser::kMaxTokens + 10, ';') + "\n",
+      "ERR_TOKEN_LIMIT", LEX, 1, "maximum token budget"},
+    {"unknown command", "Wait(0.5)\nJump(1)\n", "ERR_UNKNOWN_COMMAND", LEX, 2, "Jump"},
+    // Rigid motion arguments.
+    {"acc range", "Wait(0.5)\nMoveJ([0,0,0,0,0,0], acc=1.5)\n", "ERR_ACC_SCALE_RANGE", SEM, 2, "'acc'"},
+    {"jerk range", "MoveJ([0,0,0,0,0,0], jerk=0.001)\n", "ERR_JERK_SCALE_RANGE", SEM, 1, "'jerk'"},
+    {"blend range", "MoveL(" + pose + ", blend=0.6)\n", "ERR_BLEND_RANGE", SEM, 1, "'blend'"},
+    {"unknown option", "MoveJ([0,0,0,0,0,0], speed=0.5)\n", "ERR_UNKNOWN_PARAM", SEM, 1, "'speed'"},
+    {"duplicate target", "MoveJ([0,0,0,0,0,0], target=[0,0,0,0,0,0])\n", "ERR_DUPLICATE_PARAM",
+      SEM, 1, "Duplicate 'target' argument in MoveJ"},
+    {"missing target", "MoveJ(vel=0.5)\n", "ERR_MISSING_TARGET", SEM, 1, "missing required 'target'"},
+    {"positional after target", "MoveJ([0,0,0,0,0,0], [1,1,1,1,1,1])\n", "ERR_SYNTAX", LEX, 1,
+      "Expected named option"},
+    {"joint vector too long", "MoveJ([0,0,0,0,0,0,0])\n", "ERR_VECTOR_DIM", SEM, 1,
+      "requires exactly 6 elements"},
+    {"unknown joint unit", "MoveJ([0,0,0,0,0,0] grad)\n", "ERR_UNIT", LEX, 1, "'grad'"},
+    {"joint constant as pose", "joint J = [0,0,0,0,0,0]\nMoveL(J)\n", "ERR_TYPE_MISMATCH", SEM, 2,
+      "is a joint vector, not a Cartesian pose"},
+    {"undefined pose", "MoveL(NOPE)\n", "ERR_UNDEFINED_SYMBOL", SEM, 1, "Undefined pose constant 'NOPE'"},
+    // Pose literals.
+    {"duplicate xyz", "MoveL(Pose(xyz=[0.24,0,0.2], xyz=[0.2,0,0.2], rpy=[3.14,0,0]))\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate 'xyz'"},
+    {"rpy and quat", "MoveL(Pose(xyz=[0.24,0,0.2], rpy=[3.14,0,0], quat=[1,0,0,0]))\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate orientation"},
+    {"rpy twice", "MoveL(Pose(xyz=[0.24,0,0.2], rpy=[3.14,0,0], rpy=[3.14,0,0]))\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate orientation"},
+    {"unknown pose key", "MoveL(Pose(xyz=[0.24,0,0.2], ori=[3.14,0,0]))\n", "ERR_UNKNOWN_PARAM",
+      SEM, 1, "Unknown Pose parameter 'ori'"},
+    {"incomplete pose", "MoveL(Pose(xyz=[0.24,0,0.2]))\n", "ERR_INCOMPLETE_POSE", SEM, 1,
+      "requires both 'xyz' and orientation"},
+    {"pose out of range", "MoveL(Pose(xyz=[20,0,0.2], rpy=[3.14,0,0]))\n", "ERR_POSE_RANGE", SEM, 1,
+      "[-10.0, 10.0] m"},
+    {"shorthand pose unit", "MoveL([0.24,0,0.2,3.14,0,0] grad)\n", "ERR_UNIT", LEX, 1, "'grad'"},
+    // Circular motion.
+    {"duplicate via", "MoveC(via=[0.3,0,0.2], via=[0.3,0,0.2], target=" + pose + ")\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate 'via'"},
+    {"via dimension", "MoveC(via=[0.3,0,0.2,0], target=" + pose + ")\n", "ERR_VECTOR_DIM", SEM, 1,
+      "requires 3 elements"},
+    {"duplicate circle target",
+      "MoveC(via=[0.3,0,0.2], target=" + pose + ", target=" + pose + ")\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate 'target' parameter in MoveC"},
+    {"duplicate center", "MoveC(center=[0.24,0,0.2], center=[0.24,0,0.2], axis=[0,0,1], angle=1)\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate 'center'"},
+    {"duplicate axis", "MoveC(center=[0.24,0,0.2], axis=[0,0,1], axis=[0,0,1], angle=1)\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate 'axis'"},
+    {"zero axis", "MoveC(center=[0.24,0,0.2], axis=[0,0,0], angle=1)\n", "ERR_ZERO_AXIS", SEM, 1,
+      "cannot be zero"},
+    {"duplicate angle", "MoveC(center=[0.24,0,0.2], axis=[0,0,1], angle=1, angle=1)\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate 'angle'"},
+    {"zero angle", "MoveC(center=[0.24,0,0.2], axis=[0,0,1], angle=0)\n", "ERR_CIRCLE_ANGLE", SEM, 1,
+      "non-zero"},
+    {"angle beyond one turn", "MoveC(center=[0.24,0,0.2], axis=[0,0,1], angle=400 deg)\n",
+      "ERR_CIRCLE_ANGLE", SEM, 1, "[-2*pi, 2*pi]"},
+    {"angle unit", "MoveC(center=[0.24,0,0.2], axis=[0,0,1], angle=1 grad)\n", "ERR_UNIT", LEX, 1,
+      "'grad'"},
+    {"incomplete circle", "MoveC(center=[0.24,0,0.2], axis=[0,0,1])\n", "ERR_MOVEC_ARGS", SEM, 1,
+      "either (via=..., target=...)"},
+    {"mixed circle forms", "MoveC(via=[0.3,0,0.2], center=[0.24,0,0.2], axis=[0,0,1], angle=1)\n",
+      "ERR_MOVEC_ARGS", SEM, 1, "either (via=..., target=...)"},
+    {"duplicate target_ori",
+      "MoveC(center=[0.24,0,0.2], axis=[0,0,1], angle=1, target_ori=" + pose + ", target_ori=" +
+      pose + ")\n", "ERR_DUPLICATE_PARAM", SEM, 1, "Duplicate 'target_ori'"},
+    // Interpolated PVA waypoints.
+    {"pva space", "MovePVA(space=TOOL) { " + point + " }\n", "ERR_PVA_SPACE", SEM, 1, "'TOOL'"},
+    {"pva missing space", "MovePVA(vel=0.5) { " + point + " }\n", "ERR_MISSING_SPACE", SEM, 1,
+      "requires 'space=JOINT'"},
+    {"pva joint in impedance",
+      "ImpedanceCartesian(" + gains + ") {\n  MovePVA(space=JOINT) { " + point + " }\n}\n",
+      "ERR_IMPEDANCE_SPACE", SEM, 2, "not permitted inside ImpedanceCartesian"},
+    {"pva wrong keyword", "MovePVA(space=JOINT) { waypoint(p=[0,0,0,0,0,0]) }\n", "ERR_SYNTAX", LEX,
+      1, "Expected 'point(...)'"},
+    {"pva duplicate p", "MovePVA(space=JOINT) { point(p=[0,0,0,0,0,0], p=[0,0,0,0,0,0]) }\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "'p'"},
+    {"pva duplicate v",
+      "MovePVA(space=JOINT) { point(p=[0,0,0,0,0,0], v=[0,0,0,0,0,0], v=[0,0,0,0,0,0]) }\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "'v'"},
+    {"pva duplicate a",
+      "MovePVA(space=JOINT) { point(p=[0,0,0,0,0,0], v=[0,0,0,0,0,0], a=[0,0,0,0,0,0], "
+      "a=[0,0,0,0,0,0]) }\n", "ERR_DUPLICATE_PARAM", SEM, 1, "'a'"},
+    {"pva duplicate dt", "MovePVA(space=JOINT) { point(p=[0,0,0,0,0,0], dt=0.5, dt=0.5) }\n",
+      "ERR_DUPLICATE_PARAM", SEM, 1, "'dt'"},
+    {"pva dt range", "MovePVA(space=JOINT) { point(p=[0,0,0,0,0,0], dt=0.001) }\n", "ERR_PVA_DT", SEM,
+      1, "(0.005, 120.0]"},
+    {"pva unknown field", "MovePVA(space=JOINT) { point(p=[0,0,0,0,0,0], j=[0,0,0,0,0,0]) }\n",
+      "ERR_UNKNOWN_PARAM", SEM, 1, "Unknown waypoint parameter 'j'"},
+    {"pva missing position", "MovePVA(space=JOINT) { point(v=[0,0,0,0,0,0]) }\n",
+      "ERR_MISSING_WAYPOINT_POS", SEM, 1, "missing required position"},
+    {"pva waypoint budget", many_waypoints, "ERR_PVA_WAYPOINT_LIMIT", SEM,
+      static_cast<int>(DSLParser::kMaxPvaWaypointsPerStatement) + 2, "maximum waypoint budget"},
+    // Impedance block parameters.
+    {"translation stiffness", "ImpedanceCartesian(kt=-1, dt=0.8, kr=10, dr=0.8) " + inner + "\n",
+      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+    {"translation damping", "ImpedanceCartesian(kt=200, dt=5, kr=10, dr=0.8) " + inner + "\n",
+      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+    {"rotation stiffness", "ImpedanceCartesian(kt=200, dt=0.8, kr=500, dr=0.8) " + inner + "\n",
+      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+    {"rotation damping", "ImpedanceCartesian(kt=200, dt=0.8, kr=10, zeta_r=0) " + inner + "\n",
+      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+    {"nullspace damping", "ImpedanceCartesian(" + gains + ", null_damping=-1) " + inner + "\n",
+      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+    {"wrench dimension", "ImpedanceCartesian(" + gains + ", wrench_ff=[0,0,1]) " + inner + "\n",
+      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+    {"wrench magnitude", "ImpedanceCartesian(" + gains + ", wrench_ff=[0,0,1e4,0,0,0]) " + inner + "\n",
+      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+    {"hold boolean", "ImpedanceCartesian(" + gains + ", hold=maybe) " + inner + "\n",
+      "ERR_BOOL_VALUE", SEM, 1, ""},
+    {"impedance unknown key", "ImpedanceCartesian(" + gains + ", stiffness=1) " + inner + "\n",
+      "ERR_UNKNOWN_PARAM", SEM, 1, "'stiffness'"},
+    // Gripper, Wait and payload statements.
+    {"gripper duplicate action", "Gripper(action=OPEN, action=CLOSE)\n", "ERR_DUPLICATE_PARAM", SEM,
+      1, "'action'"},
+    {"gripper wait boolean", "Gripper(action=OPEN, wait=maybe)\n", "ERR_BOOL_VALUE", SEM, 1, ""},
+    {"gripper timeout", "Gripper(action=CLOSE, timeout=0.05)\n", "ERR_TIMEOUT_RANGE", SEM, 1, ""},
+    {"gripper unknown key", "Gripper(action=OPEN, force=1)\n", "ERR_UNKNOWN_PARAM", SEM, 1, "'force'"},
+    {"gripper positional action", "Gripper(SQUEEZE)\n", "ERR_GRIPPER_ACTION", SEM, 1, "SQUEEZE"},
+    {"gripper missing action", "Gripper(wait=true)\n", "ERR_MISSING_ACTION", SEM, 1, ""},
+    {"wait too long", "Wait(500)\n", "ERR_WAIT_RANGE", SEM, 1, ""},
+    {"payload com radius", "SetPayload(mass=0.3, com=[0.5,0,0])\n", "ERR_PAYLOAD_RANGE", SEM, 1,
+      "exceeds maximum 0.30 m"},
+    {"payload duplicate mass", "SetPayload(mass=0.3, mass=0.2)\n", "ERR_DUPLICATE_PARAM", SEM, 1,
+      "'mass'"},
+    {"payload unknown key", "SetPayload(mass=0.3, inertia=1)\n", "ERR_UNKNOWN_PARAM", SEM, 1,
+      "'inertia'"},
+    {"payload positional range", "SetPayload(2.0)\n", "ERR_PAYLOAD_RANGE", SEM, 1, ""},
+    {"payload bad argument", "SetPayload(mass=0.3, [0,0,0])\n", "ERR_SYNTAX", LEX, 1,
+      "expected mass=<kg>"},
+  };
+
+  for (const auto & tc : cases) {
+    SCOPED_TRACE(tc.label);
+    ASTProgram ast;
+    std::vector<D> diags;
+    EXPECT_FALSE(DSLParser::parse(tc.source, ast, diags));
+    const auto first_error = std::find_if(diags.begin(), diags.end(),
+      [](const D & d) {return d.severity == D::SEVERITY_ERROR;});
+    ASSERT_NE(first_error, diags.end()) << "No error diagnostic";
+    EXPECT_EQ(first_error->code, tc.code) << first_error->message;
+    EXPECT_EQ(first_error->stage, tc.stage) << first_error->code;
+    EXPECT_EQ(first_error->line_number, tc.line) << first_error->code;
+    EXPECT_NE(first_error->message.find(tc.fragment), std::string::npos)
+      << "\"" << tc.fragment << "\" not in: " << first_error->message;
+    const int lines = static_cast<int>(std::count(tc.source.begin(), tc.source.end(), '\n')) + 1;
+    for (const auto & d : diags) {
+      EXPECT_TRUE(d.severity == D::SEVERITY_ERROR || d.severity == D::SEVERITY_WARNING);
+      EXPECT_GE(d.line_number, 1) << d.code;
+      EXPECT_LE(d.line_number, lines) << d.code;
+      EXPECT_GE(d.column_number, 1) << d.code;
+      EXPECT_FALSE(d.message.empty()) << d.code;
+      EXPECT_TRUE(is_valid_printable_utf8(d.message)) << d.code;
+      EXPECT_TRUE(is_valid_printable_utf8(d.command_text)) << d.code;
+      EXPECT_LE(d.command_text.size(), DSLParser::kMaxSnippetChars) << d.code;
+    }
+  }
+}
+
+// After an error the parser resynchronizes at the next statement and keeps reporting, in source
+// order, so one compile shows every independent mistake; a valid line between them stays valid.
+TEST(DslDiagnosticContractTest, ParserRecoversAndReportsIndependentErrorsInSourceOrder)
+{
+  const std::string source =
+    "MoveJ([0,0,0,0,0,0], vel=2.0)\n"
+    "Wait(0.5)\n"
+    "Gripper(action=WIGGLE)\n"
+    "MoveJ([0,0.35,1.0,0,0.65,0])\n"
+    "SetPayload(mass=9)\n";
+  ASTProgram ast;
+  std::vector<D> diags;
+  EXPECT_FALSE(DSLParser::parse(source, ast, diags));
+  std::vector<std::pair<int, std::string>> errors;
+  for (const auto & d : diags) {
+    if (d.severity == D::SEVERITY_ERROR) {
+      errors.emplace_back(d.line_number, d.code);
+    }
+  }
+  const std::vector<std::pair<int, std::string>> expected = {
+    {1, "ERR_VEL_SCALE_RANGE"}, {3, "ERR_GRIPPER_ACTION"}, {5, "ERR_PAYLOAD_RANGE"}};
+  EXPECT_EQ(errors, expected);
+
+  // The same statements without the mistakes parse cleanly into five statements.
+  const std::string fixed =
+    "MoveJ([0,0,0,0,0,0], vel=1.0)\n"
+    "Wait(0.5)\n"
+    "Gripper(action=OPEN)\n"
+    "MoveJ([0,0.35,1.0,0,0.65,0])\n"
+    "SetPayload(mass=0.3)\n";
+  diags.clear();
+  ASSERT_TRUE(DSLParser::parse(fixed, ast, diags)) << (diags.empty() ? "" : diags.front().message);
+  EXPECT_EQ(ast.statements.size(), 5u);
+  for (const auto & d : diags) {
+    EXPECT_NE(d.severity, D::SEVERITY_ERROR) << d.code;
   }
 }
 

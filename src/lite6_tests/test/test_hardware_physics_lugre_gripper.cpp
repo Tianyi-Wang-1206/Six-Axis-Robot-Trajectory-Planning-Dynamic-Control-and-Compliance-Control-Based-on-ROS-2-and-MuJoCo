@@ -21,9 +21,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -31,6 +34,8 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <sched.h>
+#include <sys/types.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -695,82 +700,372 @@ TEST(HardwarePhysicsTest, MuJoCoGripperDriveFaultsQueueAndPhysicalGrasp)
 // 3. Lite6MujocoSystem Lifecycle, Interface Exports, Live SHM Telemetry,
 //    SysID Ring Stream, Mouse Perturbation Validation & Fault Latches
 // ---------------------------------------------------------------------------
-TEST(HardwarePhysicsTest, Lite6MujocoSystemLifecycleShmDiagnosticsAndFaults)
+
+// Returns the kernel thread ids of live (not zombie/dead) threads of this process whose comm
+// name equals `name`.
+std::vector<pid_t> threads_named(const std::string & name)
 {
-  unlink_all_shm();
+  std::vector<pid_t> tids;
+  DIR * dir = ::opendir("/proc/self/task");
+  if (dir == nullptr) {
+    return tids;
+  }
+  while (const dirent * entry = ::readdir(dir)) {
+    if (entry->d_name[0] == '.') {
+      continue;
+    }
+    const std::string task = std::string("/proc/self/task/") + entry->d_name;
+    std::ifstream comm(task + "/comm");
+    std::string value;
+    if (!std::getline(comm, value) || value != name) {
+      continue;
+    }
+    // /proc/<tid>/stat: "tid (comm) state ..."; the comm may contain spaces or parentheses.
+    std::ifstream stat_file(task + "/stat");
+    std::string stat;
+    std::getline(stat_file, stat);
+    const auto close = stat.rfind(')');
+    const char state = (close != std::string::npos && close + 2 < stat.size()) ? stat[close + 2] : '?';
+    if (state != 'Z' && state != 'X') {
+      tids.push_back(static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10)));
+    }
+  }
+  ::closedir(dir);
+  return tids;
+}
 
-  const auto desc = ament_index_cpp::get_package_share_directory("lite6_description");
-  const std::string urdf_xml = read_text_file(desc + "/urdf/lite6.urdf");
-  ASSERT_FALSE(urdf_xml.empty());
-  const auto hw_infos = hardware_interface::parse_control_resources_from_urdf(urdf_xml);
-  ASSERT_EQ(hw_infos.size(), 1u);
-  const hardware_interface::HardwareInfo valid_info = hw_infos.front();
+// pthread_join() returns once the thread has released its stack, which can be shortly before
+// the kernel stops listing the exiting task; poll briefly instead of sampling once.
+bool wait_until_no_thread_named(
+  const std::string & name, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000))
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!threads_named(name).empty()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
 
-  // A) Negative on_init validations: bad joint count & invalid physics_thread_priority.
+// Deterministic fault injection for the physics thread without touching production code.
+//
+// The calling thread and the named worker are pinned onto one CPU and the worker is moved to
+// SCHED_IDLE. A SCHED_IDLE task never preempts a runnable SCHED_OTHER task on wakeup and gets a
+// share of about 0.3 % while the caller stays runnable, so the worker makes no meaningful
+// progress until the caller blocks. Lowering a thread of one's own process to SCHED_IDLE needs no
+// privilege; raising it back would, so the worker keeps SCHED_IDLE until the next lifecycle
+// transition joins it. On destruction both threads get their original CPU affinity back, which
+// lets the idle-class worker run on any idle CPU again.
+class ScopedThreadStarvation
+{
+public:
+  explicit ScopedThreadStarvation(
+    const std::string & thread_name,
+    std::chrono::milliseconds find_timeout = std::chrono::milliseconds(2000))
   {
-    Lite6MujocoSystem bad_sys;
-    hardware_interface::HardwareComponentParams p;
-    p.hardware_info = valid_info;
-    p.hardware_info.joints.pop_back();
-    p.clock = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
-    p.logger = rclcpp::get_logger("test_hw_bad_joints");
-    EXPECT_EQ(bad_sys.init(p), hardware_interface::CallbackReturn::ERROR);
-  }
-  for (const char * bad_prio : {"-1", "100", "60abc", "not_an_int"}) {
-    Lite6MujocoSystem bad_sys;
-    hardware_interface::HardwareComponentParams p;
-    p.hardware_info = valid_info;
-    p.hardware_info.hardware_parameters["physics_thread_priority"] = bad_prio;
-    p.clock = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
-    p.logger = rclcpp::get_logger("test_hw_bad_prio");
-    EXPECT_EQ(bad_sys.init(p), hardware_interface::CallbackReturn::ERROR) << "prio=" << bad_prio;
-  }
-
-  // B) Positive full lifecycle with SCHED_OTHER (priority 0) and live SHM + diagnostics verification.
-  auto exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
-  auto diag_node = std::make_shared<rclcpp::Node>("test_mujoco_sys_diag_client");
-  exec->add_node(diag_node);
-
-  std::mutex diag_mtx;
-  DiagStatus last_diag;
-  uint64_t diag_count = 0;
-  auto diag_sub = diag_node->create_subscription<DiagArray>(
-    "/simulation/diagnostics", rclcpp::QoS(10).best_effort(),
-    [&](const DiagArray::SharedPtr msg) {
-      for (const auto & st : msg->status) {
-        if (st.name == "lite6_simulation/timing") {
-          std::lock_guard<std::mutex> lk(diag_mtx);
-          last_diag = st;
-          ++diag_count;
-        }
+    if (::sched_getaffinity(0, sizeof(saved_), &saved_) != 0) {
+      reason_ = std::string("sched_getaffinity: ") + std::strerror(errno);
+      return;
+    }
+    have_saved_ = true;
+    int cpu = -1;
+    for (int c = 0; c < CPU_SETSIZE && cpu < 0; ++c) {
+      if (CPU_ISSET(c, &saved_)) {
+        cpu = c;
       }
-    });
+    }
+    if (cpu < 0) {
+      reason_ = "calling thread has an empty CPU affinity mask";
+      return;
+    }
+    std::vector<pid_t> tids;
+    const auto deadline = std::chrono::steady_clock::now() + find_timeout;
+    while ((tids = threads_named(thread_name)).size() != 1 &&
+      std::chrono::steady_clock::now() < deadline)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (tids.size() != 1) {
+      reason_ = "expected exactly one thread named '" + thread_name + "', found " +
+        std::to_string(tids.size());
+      return;
+    }
+    worker_ = tids.front();
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    if (::sched_setaffinity(0, sizeof(one), &one) != 0) {
+      reason_ = std::string("pin caller: ") + std::strerror(errno);
+      return;
+    }
+    if (::sched_setaffinity(worker_, sizeof(one), &one) != 0) {
+      reason_ = std::string("pin worker: ") + std::strerror(errno);
+      return;
+    }
+    sched_param param{};
+    param.sched_priority = 0;
+    if (::sched_setscheduler(worker_, SCHED_IDLE, &param) != 0) {
+      reason_ = std::string("SCHED_IDLE worker: ") + std::strerror(errno);
+      return;
+    }
+    engaged_ = true;
+  }
 
-  Lite6MujocoSystem sys;
-  hardware_interface::HardwareComponentParams params;
-  params.hardware_info = valid_info;
-  params.hardware_info.hardware_parameters["physics_thread_priority"] = "0";
-  params.clock = diag_node->get_clock();
-  params.logger = rclcpp::get_logger("test_lite6_mujoco_sys");
-  params.executor = exec;
-  ASSERT_EQ(sys.init(params), hardware_interface::CallbackReturn::SUCCESS);
+  ~ScopedThreadStarvation()
+  {
+    if (have_saved_) {
+      (void)::sched_setaffinity(0, sizeof(saved_), &saved_);
+      if (worker_ != 0) {
+        (void)::sched_setaffinity(worker_, sizeof(saved_), &saved_);
+      }
+    }
+  }
 
+  ScopedThreadStarvation(const ScopedThreadStarvation &) = delete;
+  ScopedThreadStarvation & operator=(const ScopedThreadStarvation &) = delete;
+
+  bool engaged() const {return engaged_;}
+  const std::string & reason() const {return reason_;}
+
+private:
+  cpu_set_t saved_{};
+  bool have_saved_ = false;
+  bool engaged_ = false;
+  pid_t worker_ = 0;
+  std::string reason_;
+};
+
+// Keeps the calling thread runnable (never blocking) for `duration`.
+void busy_wait(std::chrono::nanoseconds duration)
+{
+  const auto until = std::chrono::steady_clock::now() + duration;
+  while (std::chrono::steady_clock::now() < until) {
+  }
+}
+
+std::string diag_value(const DiagStatus & status, const std::string & key)
+{
+  for (const auto & kv : status.values) {
+    if (kv.key == key) {
+      return kv.value;
+    }
+  }
+  return {};
+}
+
+class MujocoSystemFixture : public ::testing::Test
+{
+protected:
+  using CallbackReturn = hardware_interface::CallbackReturn;
+  using ReturnType = hardware_interface::return_type;
+
+  void SetUp() override
+  {
+    unlink_all_shm();
+    const auto desc = ament_index_cpp::get_package_share_directory("lite6_description");
+    const std::string urdf_xml = read_text_file(desc + "/urdf/lite6.urdf");
+    ASSERT_FALSE(urdf_xml.empty());
+    const auto hw_infos = hardware_interface::parse_control_resources_from_urdf(urdf_xml);
+    ASSERT_EQ(hw_infos.size(), 1u);
+    valid_info_ = hw_infos.front();
+
+    exec_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+    diag_node_ = std::make_shared<rclcpp::Node>(
+      "test_mujoco_sys_diag_client_" + std::to_string(++instance_counter_));
+    exec_->add_node(diag_node_);
+    diag_sub_ = diag_node_->create_subscription<DiagArray>(
+      "/simulation/diagnostics", rclcpp::QoS(10).best_effort(),
+      [this](const DiagArray::SharedPtr msg) {
+        for (const auto & st : msg->status) {
+          if (st.name == "lite6_simulation/timing") {
+            std::lock_guard<std::mutex> lk(diag_mtx_);
+            last_diag_ = st;
+            ++diag_count_;
+          }
+        }
+      });
+  }
+
+  void TearDown() override
+  {
+    if (sys_) {
+      // Idempotent: every transition stops and joins the physics thread.
+      EXPECT_EQ(sys_->on_deactivate(active_state()), CallbackReturn::SUCCESS);
+      EXPECT_EQ(sys_->on_cleanup(inactive_state()), CallbackReturn::SUCCESS);
+    }
+    cmd_ifaces_.clear();
+    state_ifaces_.clear();
+    sys_.reset();
+    diag_sub_.reset();
+    if (exec_ && diag_node_) {
+      exec_->remove_node(diag_node_);
+    }
+    diag_node_.reset();
+    exec_.reset();
+    unlink_all_shm();
+    EXPECT_TRUE(wait_until_no_thread_named("lite6_physics")) << "Physics thread outlived its system";
+  }
+
+  static rclcpp_lifecycle::State unconfigured_state()
+  {
+    return rclcpp_lifecycle::State(
+      lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED, "unconfigured");
+  }
+  static rclcpp_lifecycle::State inactive_state()
+  {
+    return rclcpp_lifecycle::State(lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE, "inactive");
+  }
+  static rclcpp_lifecycle::State active_state()
+  {
+    return rclcpp_lifecycle::State(lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE, "active");
+  }
+
+  hardware_interface::HardwareComponentParams make_params(const std::string & priority = "0")
+  {
+    hardware_interface::HardwareComponentParams params;
+    params.hardware_info = valid_info_;
+    params.hardware_info.hardware_parameters["physics_thread_priority"] = priority;
+    params.clock = diag_node_->get_clock();
+    params.logger = rclcpp::get_logger("test_lite6_mujoco_sys");
+    params.executor = exec_;
+    return params;
+  }
+
+  // init -> export interfaces -> configure -> activate, leaving physics in its startup hold.
+  void bring_up_active()
+  {
+    sys_ = std::make_unique<Lite6MujocoSystem>();
+    ASSERT_EQ(sys_->init(make_params("0")), CallbackReturn::SUCCESS);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  auto state_ifaces = sys.export_state_interfaces();
-  auto cmd_ifaces = sys.export_command_interfaces();
+    state_ifaces_ = sys_->export_state_interfaces();
+    cmd_ifaces_ = sys_->export_command_interfaces();
 #pragma GCC diagnostic pop
-  ASSERT_EQ(state_ifaces.size(), 26u);  // 6*(pos,vel,eff) + 2*(pos,vel,acc,eff)
-  ASSERT_EQ(cmd_ifaces.size(), 6u);     // 6 arm effort commands
+    ASSERT_EQ(cmd_ifaces_.size(), 6u);
+    ASSERT_EQ(sys_->on_configure(unconfigured_state()), CallbackReturn::SUCCESS);
+    ASSERT_EQ(sys_->on_activate(inactive_state()), CallbackReturn::SUCCESS);
+  }
 
-  const rclcpp_lifecycle::State unconfigured(
-    lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED, "unconfigured");
-  const rclcpp_lifecycle::State inactive(
-    lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE, "inactive");
-  const rclcpp_lifecycle::State active(
-    lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE, "active");
+  // on_activate() zeroes the command buffer, so efforts must be set after activation.
+  void set_efforts(const std::array<double, 6> & efforts)
+  {
+    for (size_t i = 0; i < 6; ++i) {
+      ASSERT_TRUE(cmd_ifaces_[i].set_value(efforts[i]));
+    }
+  }
 
-  ASSERT_EQ(sys.on_configure(unconfigured), hardware_interface::CallbackReturn::SUCCESS);
+  // Submits an effective (> 0.01 Nm) effort, which releases the startup hold, and waits until
+  // diagnostics confirm that physics runs independently.
+  void start_physics()
+  {
+    ASSERT_NO_FATAL_FAILURE(set_efforts({0.5, 0.0, 0.0, 0.0, 0.0, 0.0}));
+    ASSERT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::OK);
+    ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
+      // A single write leaves diagnostics at WARN ("control write is late"), never ERROR.
+      return st.level != DiagStatus::ERROR && diag_value(st, "started") == "true" &&
+             diag_value(st, "physics_active") == "true";
+    })) << "Physics did not leave its startup hold: " << last_diag().message;
+  }
+
+  // Waits for a diagnostics message received after the call that satisfies pred.
+  bool wait_diag(
+    const std::function<bool(const DiagStatus &)> & pred,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(2000))
+  {
+    uint64_t start_count = 0;
+    {
+      std::lock_guard<std::mutex> lk(diag_mtx_);
+      start_count = diag_count_;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      exec_->spin_some(std::chrono::milliseconds(2));
+      {
+        std::lock_guard<std::mutex> lk(diag_mtx_);
+        if (diag_count_ > start_count && pred(last_diag_)) {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+  }
+
+  DiagStatus last_diag()
+  {
+    std::lock_guard<std::mutex> lk(diag_mtx_);
+    return last_diag_;
+  }
+
+  static bool diag_error_contains(const DiagStatus & st, const std::string & text)
+  {
+    return st.level == DiagStatus::ERROR && st.message.find(text) != std::string::npos;
+  }
+
+  hardware_interface::HardwareInfo valid_info_;
+  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> exec_;
+  rclcpp::Node::SharedPtr diag_node_;
+  rclcpp::Subscription<DiagArray>::SharedPtr diag_sub_;
+  std::mutex diag_mtx_;
+  DiagStatus last_diag_;
+  uint64_t diag_count_ = 0;
+  std::unique_ptr<Lite6MujocoSystem> sys_;
+  std::vector<hardware_interface::StateInterface> state_ifaces_;
+  std::vector<hardware_interface::CommandInterface> cmd_ifaces_;
+  const rclcpp::Duration period_ = rclcpp::Duration::from_seconds(0.001);
+  static inline int instance_counter_ = 0;
+};
+
+// A) Negative on_init validations: joint count, unknown arm joint, scheduling priority.
+TEST_F(MujocoSystemFixture, InitRejectsInvalidHardwareInfo)
+{
+  {
+    Lite6MujocoSystem bad_sys;
+    auto p = make_params("0");
+    p.hardware_info.joints.pop_back();
+    EXPECT_EQ(bad_sys.init(p), CallbackReturn::ERROR);
+  }
+  {
+    // A renamed arm joint has neither LuGre parameters nor a MuJoCo joint/actuator.
+    Lite6MujocoSystem bad_sys;
+    auto p = make_params("0");
+    p.hardware_info.joints.front().name = "joint_unknown";
+    EXPECT_EQ(bad_sys.init(p), CallbackReturn::ERROR);
+  }
+  for (const char * bad_prio : {"-1", "100", "60abc", "not_an_int", ""}) {
+    Lite6MujocoSystem bad_sys;
+    EXPECT_EQ(bad_sys.init(make_params(bad_prio)), CallbackReturn::ERROR) << "prio=" << bad_prio;
+  }
+  // Both inclusive priority bounds are accepted (scheduling itself is requested on activation).
+  for (const char * good_prio : {"0", "99"}) {
+    Lite6MujocoSystem good_sys;
+    EXPECT_EQ(good_sys.init(make_params(good_prio)), CallbackReturn::SUCCESS)
+      << "prio=" << good_prio;
+  }
+  EXPECT_TRUE(threads_named("lite6_physics").empty()) << "init() must not start physics";
+}
+
+// B) Positive lifecycle with SCHED_OTHER (priority 0): exports, SHM regions, startup hold,
+//    VisualStatePod/JointStatePod/SysID ring telemetry, perturbation sanitization, diagnostics.
+TEST_F(MujocoSystemFixture, LifecycleExportsShmTelemetryAndHealthyDiagnostics)
+{
+  sys_ = std::make_unique<Lite6MujocoSystem>();
+  ASSERT_EQ(sys_->init(make_params("0")), CallbackReturn::SUCCESS);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  state_ifaces_ = sys_->export_state_interfaces();
+  cmd_ifaces_ = sys_->export_command_interfaces();
+#pragma GCC diagnostic pop
+  ASSERT_EQ(state_ifaces_.size(), 26u);  // 6*(pos,vel,eff) + 2*(pos,vel,acc,eff)
+  ASSERT_EQ(cmd_ifaces_.size(), 6u);     // 6 arm effort commands
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(cmd_ifaces_[i].get_interface_name(), "effort");
+    EXPECT_EQ(cmd_ifaces_[i].get_prefix_name(), "joint" + std::to_string(i + 1));
+  }
+
+  ASSERT_EQ(sys_->on_configure(unconfigured_state()), CallbackReturn::SUCCESS);
 
   // Verify state & sysid SHM regions were created and initialized.
   lite6_interfaces::shm::ShmHandle<lite6_interfaces::shm::StateShmSegment> state_shm;
@@ -789,34 +1084,20 @@ TEST(HardwarePhysicsTest, Lite6MujocoSystemLifecycleShmDiagnosticsAndFaults)
   lite6_interfaces::shm::ShmHandle<lite6_interfaces::shm::PerturbShmSegment> perturb_shm;
   ASSERT_TRUE(perturb_shm.open(true));
 
-  // Re-trigger diagnostics discovery & activate.
-  ASSERT_EQ(sys.on_activate(inactive), hardware_interface::CallbackReturn::SUCCESS);
+  ASSERT_EQ(sys_->on_activate(inactive_state()), CallbackReturn::SUCCESS);
 
-  auto wait_diag = [&](
-    const std::function<bool(const DiagStatus &)> & pred,
-    std::chrono::milliseconds timeout = std::chrono::milliseconds(1500)) -> bool
-  {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-      exec->spin_some(std::chrono::milliseconds(2));
-      {
-        std::lock_guard<std::mutex> lk(diag_mtx);
-        if (diag_count > 0 && pred(last_diag)) {
-          return true;
-        }
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    return false;
-  };
+  // Until the first effective effort the pose is held and diagnostics say so.
+  ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
+    return st.level == DiagStatus::OK && diag_value(st, "physics_active") == "true" &&
+           diag_value(st, "started") == "false";
+  })) << last_diag().message;
+  EXPECT_NE(last_diag().message.find("Waiting for first effective effort"), std::string::npos);
+  // Sub-threshold (|effort| <= 0.01 Nm) commands keep the startup hold.
+  ASSERT_NO_FATAL_FAILURE(set_efforts({0.01, -0.01, 0.0, 0.0, 0.0, 0.0}));
+  ASSERT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::OK);
+  ASSERT_TRUE(wait_diag([](const DiagStatus & st) {return diag_value(st, "started") == "false";}));
 
-  // Start independent physics by submitting an effective (> 0.01 Nm) effort command.
-  ASSERT_TRUE(cmd_ifaces[0].set_value(0.5));
-  for (size_t i = 1; i < 6; ++i) {
-    ASSERT_TRUE(cmd_ifaces[i].set_value(0.0));
-  }
-  const auto period = rclcpp::Duration::from_seconds(0.001);
-  ASSERT_EQ(sys.write(diag_node->now(), period), hardware_interface::return_type::OK);
+  ASSERT_NO_FATAL_FAILURE(start_physics());
 
   // Pump read()/write() while physics advances and verify VisualStatePod, JointStatePod,
   // SysID ring capture, and invalid mouse perturbation resilience.
@@ -837,11 +1118,18 @@ TEST(HardwarePhysicsTest, Lite6MujocoSystemLifecycleShmDiagnosticsAndFaults)
 
   for (int k = 0; k < 40; ++k) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    ASSERT_EQ(sys.read(diag_node->now(), period), hardware_interface::return_type::OK);
-    ASSERT_EQ(sys.write(diag_node->now(), period), hardware_interface::return_type::OK);
-    exec->spin_some(std::chrono::milliseconds(0));
+    ASSERT_EQ(sys_->read(diag_node_->now(), period_), ReturnType::OK);
+    ASSERT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::OK);
+    exec_->spin_some(std::chrono::milliseconds(0));
   }
   sysid_shm->consumer_active.store(0U, std::memory_order_release);
+
+  // Exported state interfaces mirror the latest physics snapshot.
+  for (const auto & si : state_ifaces_) {
+    const auto value = si.get_optional<double>();
+    ASSERT_TRUE(value.has_value()) << si.get_name();
+    EXPECT_TRUE(std::isfinite(*value)) << si.get_name();
+  }
 
   // Check VisualStatePod & JointStatePod & SysId ring contents.
   {
@@ -852,6 +1140,7 @@ TEST(HardwarePhysicsTest, Lite6MujocoSystemLifecycleShmDiagnosticsAndFaults)
     EXPECT_EQ(vp.active, 1U);
     EXPECT_GT(vp.steps, 0ULL);
     EXPECT_GT(vp.simulation_time, 0.0);
+    EXPECT_NEAR(vp.simulation_time, 1e-4 * static_cast<double>(vp.steps), 1e-9);
     for (int i = 0; i < 14; ++i) {
       EXPECT_TRUE(std::isfinite(vp.object_qpos[i]));
     }
@@ -871,68 +1160,171 @@ TEST(HardwarePhysicsTest, Lite6MujocoSystemLifecycleShmDiagnosticsAndFaults)
       EXPECT_GE(sample.step, prev_step);
       EXPECT_GT(sample.simulation_time, 0.0);
       EXPECT_NEAR(sample.control_period, 0.001, 1e-9);
+      EXPECT_GE(sample.physics_lag, 0.0);
+      EXPECT_GE(sample.command_age, 0.0);
+      EXPECT_LE(sample.stamp_ns, sample.read_stamp_ns);
       prev_step = sample.step;
       ++popped;
     }
     EXPECT_GT(popped, 0u);
+    EXPECT_EQ(sysid_shm->ring.dropped.load(), 0ULL);
   }
 
-  // Verify healthy diagnostics reported physics_active == "true".
+  // Verify healthy diagnostics with the invalid perturbation ignored.
   ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
-    for (const auto & kv : st.values) {
-      if (kv.key == "physics_active" && kv.value == "true") {
-        return true;
-      }
-    }
-    return false;
-  }));
+    return st.level != DiagStatus::ERROR && diag_value(st, "physics_active") == "true" &&
+           diag_value(st, "started") == "true";
+  })) << last_diag().message;
+  EXPECT_NE(diag_value(last_diag(), "applied_command_sequence"), "0");
 
-  // C) Fault::INVALID_COMMAND: writing NaN effort returns ERROR and reports diagnostic ERROR.
-  ASSERT_TRUE(cmd_ifaces[0].set_value(std::numeric_limits<double>::quiet_NaN()));
-  EXPECT_EQ(sys.write(diag_node->now(), period), hardware_interface::return_type::ERROR);
-  EXPECT_EQ(sys.read(diag_node->now(), period), hardware_interface::return_type::ERROR);
-  ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
-    return st.level == DiagStatus::ERROR &&
-           st.message.find("Non-finite effort command") != std::string::npos;
-  }));
-
-  // Deactivate clears active flag in VisualStatePod.
-  ASSERT_EQ(sys.on_deactivate(active), hardware_interface::CallbackReturn::SUCCESS);
+  // Deactivate clears the active flag in VisualStatePod and joins the physics thread.
+  ASSERT_EQ(sys_->on_deactivate(active_state()), CallbackReturn::SUCCESS);
+  EXPECT_TRUE(wait_until_no_thread_named("lite6_physics"));
   {
     lite6_interfaces::shm::VisualStatePod vp{};
     uint64_t vseq = 0;
     ASSERT_TRUE(state_shm->visual_state.read(vp, vseq));
     EXPECT_EQ(vp.active, 0U);
   }
-
-  // D) Reactivate + Fault::COMMAND_OVERFLOW: start physics (so 10 kHz mj_step paces the thread),
-  //    then push commands in a tight loop with hoisted Time (no clock mutex per iteration) so
-  //    4096 writes land in < 80 us (faster than one 100 us physics step).
-  ASSERT_TRUE(cmd_ifaces[0].set_value(0.5));
-  ASSERT_EQ(sys.on_activate(inactive), hardware_interface::CallbackReturn::SUCCESS);
-  const rclcpp::Time t_now = diag_node->now();
-  ASSERT_EQ(sys.write(t_now, period), hardware_interface::return_type::OK);
-  std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  bool saw_overflow = false;
-  for (int k = 0; k < 200000; ++k) {
-    if (sys.write(t_now, period) == hardware_interface::return_type::ERROR) {
-      saw_overflow = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(saw_overflow);
+  // Inactive hardware accepts but ignores writes (no queueing while physics is stopped).
+  EXPECT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::OK);
   ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
-    return st.level == DiagStatus::ERROR &&
-           st.message.find("Command history overflow") != std::string::npos;
+    return diag_value(st, "physics_active") == "false";
   }));
-
-  ASSERT_EQ(sys.on_deactivate(active), hardware_interface::CallbackReturn::SUCCESS);
-  ASSERT_EQ(sys.on_cleanup(inactive), hardware_interface::CallbackReturn::SUCCESS);
+  EXPECT_EQ(last_diag().message, "Physics stopped");
 
   state_shm.close();
   sysid_shm.close();
   perturb_shm.close();
-  unlink_all_shm();
+}
+
+// C) Fault::INVALID_COMMAND: a non-finite effort latches the fault for read() and write().
+TEST_F(MujocoSystemFixture, NonFiniteEffortLatchesInvalidCommandFault)
+{
+  ASSERT_NO_FATAL_FAILURE(bring_up_active());
+  ASSERT_NO_FATAL_FAILURE(start_physics());
+  for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity()})
+  {
+    ASSERT_TRUE(cmd_ifaces_[3].set_value(bad));
+    EXPECT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::ERROR);
+    EXPECT_EQ(sys_->read(diag_node_->now(), period_), ReturnType::ERROR);
+  }
+  ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
+    return diag_error_contains(st, "Non-finite effort command");
+  })) << last_diag().message;
+  // The latch survives a later finite command until the next activation.
+  ASSERT_NO_FATAL_FAILURE(set_efforts({0.5, 0.0, 0.0, 0.0, 0.0, 0.0}));
+  EXPECT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::ERROR);
+}
+
+// D) Fault::COMMAND_OVERFLOW. A starved physics thread cannot drain the 4096-entry command
+//    history, so the 4097th outstanding write must fail; the fault latches, stops physics and is
+//    cleared only by a new activation. (The former version of this case raced write() against a
+//    free-running consumer: on_activate() zeroed the 0.5 Nm set before activation, so physics
+//    never left its startup hold and the overflow depended on relative thread speed.)
+TEST_F(MujocoSystemFixture, CommandHistoryOverflowLatchesFaultUntilReactivation)
+{
+  constexpr size_t kCommandHistory = 4096;
+  ASSERT_NO_FATAL_FAILURE(bring_up_active());
+  ASSERT_NO_FATAL_FAILURE(start_physics());
+  // Physics is paced by steady_clock and keeps up, so the queue holds no undue history now.
+  size_t accepted = 0;
+  bool overflow = false;
+  {
+    ScopedThreadStarvation starve("lite6_physics");
+    if (!starve.engaged()) {
+      GTEST_SKIP() << "Physics thread starvation unavailable on this host: " << starve.reason();
+    }
+    const rclcpp::Time stamp = diag_node_->now();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!overflow && accepted < 50 * kCommandHistory &&
+      std::chrono::steady_clock::now() < deadline)
+    {
+      if (sys_->write(stamp, period_) == ReturnType::ERROR) {
+        overflow = true;
+      } else {
+        ++accepted;
+      }
+    }
+  }
+  ASSERT_TRUE(overflow) << "No overflow after " << accepted << " writes";
+  // The history starts empty, so at least its full capacity is accepted before the overflow.
+  EXPECT_GE(accepted, kCommandHistory);
+  ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
+    return diag_error_contains(st, "Command history overflow") &&
+           diag_value(st, "physics_active") == "false";
+  })) << last_diag().message;
+  EXPECT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::ERROR);
+  EXPECT_EQ(sys_->read(diag_node_->now(), period_), ReturnType::ERROR);
+
+  // A new activation clears the latch, resets the command history and restarts physics.
+  ASSERT_EQ(sys_->on_deactivate(active_state()), CallbackReturn::SUCCESS);
+  ASSERT_EQ(sys_->on_activate(inactive_state()), CallbackReturn::SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(start_physics());
+  for (int k = 0; k < 20; ++k) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_EQ(sys_->read(diag_node_->now(), period_), ReturnType::OK);
+    ASSERT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::OK);
+  }
+}
+
+// E) Fault::STALE_STATE. Feedback older than kJointStateStaleTimeoutNs (100 ms) while physics is
+//    active must fail read(), latch the fault and stop the simulation instead of serving old data.
+TEST_F(MujocoSystemFixture, StarvedPhysicsFeedbackLatchesStaleStateFault)
+{
+  ASSERT_NO_FATAL_FAILURE(bring_up_active());
+  ASSERT_NO_FATAL_FAILURE(start_physics());
+  ASSERT_EQ(sys_->read(diag_node_->now(), period_), ReturnType::OK);
+  ReturnType starved_read = ReturnType::OK;
+  {
+    ScopedThreadStarvation starve("lite6_physics");
+    if (!starve.engaged()) {
+      GTEST_SKIP() << "Physics thread starvation unavailable on this host: " << starve.reason();
+    }
+    // Four stale timeouts: even an occasional SCHED_IDLE slice cannot catch physics back up.
+    busy_wait(std::chrono::milliseconds(400));
+    starved_read = sys_->read(diag_node_->now(), period_);
+  }
+  EXPECT_EQ(starved_read, ReturnType::ERROR);
+  ASSERT_TRUE(wait_diag([](const DiagStatus & st) {
+    return diag_error_contains(st, "Stale physics feedback");
+  })) << last_diag().message;
+  EXPECT_EQ(sys_->write(diag_node_->now(), period_), ReturnType::ERROR);
+  {
+    // The physics thread leaves its loop on the latched fault and then reports inactive physics;
+    // it is still idle-class here, so allow it time to be scheduled.
+    lite6_interfaces::shm::ShmHandle<lite6_interfaces::shm::StateShmSegment> state_shm;
+    ASSERT_TRUE(state_shm.open(false));
+    lite6_interfaces::shm::VisualStatePod vp{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+      uint64_t vseq = 0;
+      ASSERT_TRUE(state_shm->visual_state.read(vp, vseq));
+      if (vp.active == 0U) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+    EXPECT_EQ(vp.active, 0U) << "Visual state must report stopped physics after a fault";
+  }
+}
+
+// F) Remaining lifecycle edges: shutdown and error transitions stop physics and are idempotent.
+TEST_F(MujocoSystemFixture, ShutdownAndErrorTransitionsStopPhysics)
+{
+  ASSERT_NO_FATAL_FAILURE(bring_up_active());
+  ASSERT_NO_FATAL_FAILURE(start_physics());
+  ASSERT_EQ(threads_named("lite6_physics").size(), 1u);
+  EXPECT_EQ(sys_->on_error(active_state()), CallbackReturn::SUCCESS);
+  EXPECT_TRUE(wait_until_no_thread_named("lite6_physics"));
+  EXPECT_EQ(sys_->on_error(active_state()), CallbackReturn::SUCCESS);
+
+  ASSERT_EQ(sys_->on_activate(inactive_state()), CallbackReturn::SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(start_physics());
+  EXPECT_EQ(sys_->on_shutdown(active_state()), CallbackReturn::SUCCESS);
+  EXPECT_TRUE(wait_until_no_thread_named("lite6_physics"));
+  EXPECT_EQ(sys_->on_shutdown(inactive_state()), CallbackReturn::SUCCESS);
 }
 
 }  // namespace
