@@ -1,0 +1,2842 @@
+% Build from the workspace root:
+% latexmk -pdf -interaction=nonstopmode -halt-on-error -outdir=/tmp/six-axis-robot-document docs/six_axis_robot_technical_document.tex
+% Vector plots are provided in docs/figures; diagrams are native TikZ. No bibliography database.
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=25mm]{geometry}
+\usepackage{amsmath,amssymb,bm,mathtools}
+\usepackage{booktabs,longtable,array,tabularx}
+\usepackage{graphicx,xcolor,microtype}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{pdflscape}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{listings}
+\graphicspath{{docs/figures/}{figures/}}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=blue!45!black,citecolor=blue!45!black,urlcolor=blue!45!black]{hyperref}
+\hypersetup{pdftitle={Six-axis robot simulation: Models, Planning, Control, and Supervisory Architecture},pdfauthor={Six-axis robot project}}
+\setlist{itemsep=3pt,topsep=5pt}
+\setlength{\emergencystretch}{2em}
+\setcounter{tocdepth}{2}
+\numberwithin{equation}{section}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\T}{^{\mathsf T}}
+\newcommand{\dd}{\,\mathrm d}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\sat}{\operatorname{sat}}
+\newcommand{\clip}{\operatorname{clip}}
+\newcommand{\sgn}{\operatorname{sgn}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\norm}[1]{\left\lVert#1\right\rVert}
+\DeclareRobustCommand{\code}[1]{\nolinkurl{#1}}
+% First argument is a neutral display locator; the second retains the exact source location.
+\newcommand{\sourcepath}[2]{\nolinkurl{#1}}
+\newcommand{\source}[1]{\par\smallskip\noindent\begin{minipage}{\linewidth}\raggedright\textit{Implementation:} #1\end{minipage}\par\smallskip}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\lstset{basicstyle=\small\ttfamily,breaklines=true,frame=single,columns=fullflexible,keepspaces=true}
+
+
+% Signal-flow notation shared by the controller diagrams.
+\tikzset{
+ ctlblock/.style={draw=blue!50!black,rounded corners=2pt,fill=blue!3,
+   align=center,minimum height=10mm,text width=30mm,inner sep=2mm},
+ ctlmodel/.style={ctlblock,draw=violet!70!black,fill=violet!4},
+ ctlplant/.style={ctlblock,draw=green!40!black,fill=green!4},
+ ctllimit/.style={ctlblock,draw=red!65!black,fill=red!3},
+ ctlmemory/.style={ctlblock,draw=orange!65!black,fill=orange!4},
+ ctlsum/.style={draw,circle,minimum size=6mm,inner sep=0pt,fill=white},
+ ctlsignal/.style={-{Latex[length=2mm]},semithick},
+ ctlfeedback/.style={ctlsignal,draw=green!35!black},
+ ctlaw/.style={ctlsignal,draw=orange!65!black},
+ ctltap/.style={circle,fill,inner sep=1.1pt},
+ ctlboundary/.style={draw=blue!20,dashed,rounded corners=4pt,fill=blue!1},
+ ctlheading/.style={anchor=west,font=\small\bfseries},
+ ctlsection/.style={anchor=west,font=\scriptsize\bfseries,text=black!60},
+ ctlport/.style={draw=black!25,rounded corners=2pt,fill=white,
+   font=\scriptsize,inner xsep=4pt,inner ysep=3pt},
+ ctllabel/.style={font=\scriptsize,align=center,fill=white,inner sep=1.5pt}
+}
+
+\title{\textbf{Six-axis robot simulation}\\[5mm]
+Models, Kinematics, Trajectory Planning,\\Control, Identification, and Supervisory Architecture}
+\author{Technical description}
+\date{28 November 2026}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+This document describes a six-axis manipulator simulation with an articulated
+parallel gripper, a MuJoCo plant, a ROS~2 control backend, and two operator-facing
+stacks: a debugging interface and a trajectory-programming Studio. It explains
+the mathematical models, control algorithms, and the
+division of responsibilities between geometric planning, numerical trajectory
+optimization, torque control, discrete-event supervision, and communication.
+Particular attention is given to third-order planning, computed-torque control,
+compliance, and the timing and ownership rules needed to connect them.
+The scope covers system design and operating principles, including the distinctions
+between mathematical guarantees, finite numerical checks, heuristic optimization,
+and physical-model assumptions.
+\end{abstract}
+\tableofcontents
+\clearpage
+
+\section{System scope and notation}
+\label{sec:scope}
+The plant integrates at a fixed $h_p=10^{-4}$~s, while the arm controller and
+trajectory samples use $h_c=10^{-3}$~s. These are nominal simulation and control
+cadences; a fixed integration step does not guarantee that a host meets every
+wall-clock deadline. Pinocchio supplies model kinematics and dynamics, Coal supplies
+planning collision queries, and MuJoCo supplies articulated-body and contact physics.
+
+The debugging stack accepts individual industrial motions and supports interactive
+compliance, teaching, and friction identification. Studio compiles a domain-specific
+language (DSL) into execution blocks, including blended motion, explicit PVA
+waypoints, impedance trajectories, gripper commands, waits, and payload changes.
+The debugging \code{MotionPlanner} delegates motion generation and verification
+to \code{ProgramCompiler}; the two stacks do not have unrelated trajectory engines.
+They have different supervisors and user workflows over the same backend. Their
+launch configurations are alternatives for operating one robot instance; no
+distributed arbitration between two simultaneously commanding supervisors is implied.
+
+\begin{table}[htbp]
+\centering
+\caption{Notation and coordinate conventions.}
+\begin{tabularx}{\linewidth}{lY}
+\toprule Symbol & Meaning \\
+\midrule
+$q,\dot q,\ddot q\in\R^6$ & Arm joint position, velocity, acceleration. \\
+$r\in\R^2$, $Q=[q\T,r\T]\T$ & Measured jaw coordinates and full eight-coordinate robot model. \\
+$M(Q),C(Q,\dot Q),g(Q)$ & Link/jaw inertia, Coriolis matrix, and gravity vector from Pinocchio. \\
+$A=\diag(a_1,\ldots,a_6)$ & Known rotor armature inertia, separate from URDF link inertia. \\
+$T=(R,p)\in SE(3)$ & TCP pose in the base/world-aligned task coordinates. \\
+$J$, $V=[v\T,\omega\T]\T$ & TCP Jacobian and twist; linear components precede angular components. \\
+$w=[f\T,m\T]\T$ & TCP wrench in the same axes and at the TCP origin; joint contribution $J\T w$. \\
+$u\in[0,1]$ & Dimensionless geometric path parameter; primes denote derivatives with respect to $u$. \\
+$v_u=\dot u$, $a_u=\ddot u$, $j_u=\dddot u$ & Scalar path timing states, distinct from Cartesian velocity. \\
+$(\cdot)_d$, $(\cdot)_e$ & Desired reference and captured equilibrium, respectively. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+All equations use SI units. Public Cartesian poses refer to \code{link_eef}, not
+the bare flange \code{link6}. The TCP offset is 0.0811~m along the flange's local
+$z$ axis. The controller uses \code{LOCAL_WORLD_ALIGNED} Jacobians: the origin is
+the TCP and the axes are world aligned. This distinction matters for wrench
+application, rotational errors, and classical Cartesian acceleration.
+
+\section{Physical and control models}
+\label{sec:model}
+\source{\sourcepath{description/urdf/robot.urdf}{lite6_description/urdf/lite6.urdf}, \sourcepath{robot_arm.urdf}{lite6_arm.urdf};
+\sourcepath{description/mujoco/robot.xml}{lite6_description/mujoco/lite6.xml}, \code{scene.xml};
+\sourcepath{hardware/include/hardware/lugre_friction.hpp}{lite6_hardware/include/lite6_hardware/lugre_friction.hpp}; controller \code{update_payload_model}.}
+
+\subsection{Three model roles}
+The simulation scene contains the six arm joints, two sliding jaw joints,
+mechanical jaw coupling, and freely moving grasp objects. The full URDF retains
+eight coordinates for controller and SysID dynamics. The generated planning URDF
+fixes the fingers and replaces finger collision meshes with boxes covering their
+complete swept stroke. It therefore has six active coordinates and conservatively
+checks finger clearance without planning jaw motion. It is explicitly a planning/FK
+model, not the source for full articulated dynamics.
+
+Ignoring the coordinates of free objects for notation, an arm-row balance is
+\begin{equation}
+ [M(Q)\ddot Q+C(Q,\dot Q)\dot Q+g(Q)]_a
+ +A\ddot q+\tau_f=\tau_a+\tau_{\mathrm{ext}}.
+ \label{eq:plant}
+\end{equation}
+The subscript $a$ selects the first six generalized forces. Contacts and mouse
+perturbations contribute to $\tau_{\mathrm{ext}}$. This equation explains the
+controller's model decomposition; MuJoCo solves its own complete constrained
+scene dynamics, including the jaw coupling and object contacts.
+
+The MJCF uses an implicit integrator, Newton contact solver, elliptic friction
+cones, 100 solver iterations, tolerance $10^{-10}$, and a six-iteration no-slip
+postprocessor. Arm joints have native damping and friction-loss set to zero:
+the custom LuGre model supplies their friction. Arm motors have unit transmission
+and torque limits $(50,50,32,32,32,20)$~Nm. The gripper has its own drive law and
+native joint friction loss, so the arm-friction assumptions should not be applied
+to the jaws.
+
+\subsection{LuGre friction and exact internal-state update}
+For each arm joint, define $z$ as mean bristle deflection and $v=\dot q_i$.
+The implemented torque-valued Stribeck function and dynamics are
+\begin{align}
+ G(v)&=F_c+(F_s-F_c)\exp[-(v/v_s)^2],\\
+ \dot z&=v-\frac{\sigma_0|v|}{G(v)}z,\label{eq:lugre}\\
+ \tau_f&=\sigma_0z+\sigma_1\dot z+\sigma_2v.
+\end{align}
+The normalization is important: $G$ has torque units, so the factor $\sigma_0$
+appears in the decay rate. Equivalently, a displacement-valued LuGre function is
+$g_z(v)=G(v)/\sigma_0$. This is the dynamic-friction structure introduced in the
+LuGre literature~\cite{lugre}; the particular parameters and discrete update here
+come from the implementation.
+
+For a velocity held constant during one physics substep, let
+$\lambda_z=\sigma_0|v|/G(v)$ and
+$z_\infty=\sgn(v)G(v)/\sigma_0$. Then
+\begin{equation}
+ z_{n+1}=z_n+(z_\infty-z_n)\bigl(1-e^{-\lambda_z h_p}\bigr).
+ \label{eq:lugre-exact}
+\end{equation}
+The code evaluates the torque from $(z_n,v_n)$ first, then advances $z$.
+It uses \code{expm1} and fused multiply-add to avoid cancellation for small
+$\lambda_z h_p$. At $v=0$, $z$ is retained, preserving presliding memory and
+static torque. The applied MuJoCo generalized force is $-\tau_f$, because
+$\tau_f$ is defined as the torque the motor must overcome. The state update is
+exact for the frozen-velocity ODE, not an exact integration of the coupled robot.
+
+\begin{table}[htbp]
+\centering
+\caption{Arm LuGre parameters in the source. $v_s=0.02$~rad/s on every joint.}
+\begin{tabular}{rrrrrr}
+\toprule Joint & $F_c$ [Nm] & $F_s$ [Nm] & $\sigma_0$ [Nm/rad] & $\sigma_1$ [Nm\,s/rad] & $\sigma_2$ [Nm\,s/rad]\\
+\midrule
+1,2 & 1.5 & 1.725 & 3000 & 0.075 & 1.0\\
+3 & 1.0 & 1.150 & 2000 & 0.050 & 0.5\\
+4 & 0.5 & 0.575 & 1000 & 0.025 & 0.2\\
+5 & 0.2 & 0.230 & 400 & 0.010 & 0.1\\
+6 & 0.1 & 0.115 & 200 & 0.005 & 0.05\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At steady nonzero velocity, $\dot z=0$ and
+$\tau_{f,\infty}=G(v)\sgn(v)+\sigma_2v$. Near reversal the dynamic state makes
+friction history dependent; away from reversal and the Stribeck region, the model
+approaches viscous-plus-Coulomb friction. This separation motivates the controller
+feedforward and identification strategy in Section~\ref{sec:sysid}.
+
+Figures~\ref{fig:friction-steady} and~\ref{fig:friction-memory} make two different
+comparisons. The steady-sliding curve evaluates an equilibrium at each nonzero
+velocity; the prescribed-motion example instead evolves one bristle state through the
+complete velocity history. The simplified model uses the same high-speed
+coefficients $F_v=\sigma_2$ and $F_c$, so the differences expose model structure
+rather than a deliberately poor parameter fit.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{friction_steady_comparison.pdf}
+\caption{Steady sliding for joint 1: $F_c=1.5$~Nm, $F_s=1.725$~Nm,
+$v_s=0.02$~rad/s, and $F_v=1$~Nm\,s/rad. Solid curves show
+$G(v)\sgn(v)+F_vv$; dashed curves show $F_vv+F_c\tanh(300v)$.
+The right panel magnifies positive sliding speeds. Shading marks the
+$v\geq0.08$~rad/s speed criterion used by identification; reversal settling
+is an additional requirement. Open circles are one-sided sliding limits at
+zero velocity, not a unique static LuGre torque.}
+\label{fig:friction-steady}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{friction_memory_comparison.pdf}
+\caption{Dynamic memory under prescribed joint-1 velocity, with initially
+unstrained bristles $z_0=0$. The LuGre recurrence uses $h_p=0.1$~ms, evaluates
+torque before advancing $z$, and retains $z$ during the shaded standstill
+intervals. The reduced model returns zero torque at zero velocity, while LuGre
+retains the loading history. This is a constitutive-model comparison under
+imposed motion, not a free-response or closed-loop robot experiment.}
+\label{fig:friction-memory}
+\end{figure}
+
+\subsection{Armature and articulated gripper dynamics}
+Each armature is $a_i=0.1$~kg\,m$^2$ in MJCF and controller configuration.
+Rotor inertia augments the arm block to $\bar M=M_{aa}+A$.
+Because $A$ is constant, it contributes $A\ddot q$ and momentum $A\dot q$,
+but no extra gravity or configuration-dependent Coriolis term. It is included
+even in SYSID; otherwise rotor torque would contaminate the friction estimate.
+
+The controller reads measured jaw positions and velocities into $Q,\dot Q$.
+For RNEA it sets jaw accelerations to zero; it does not feed simulator jaw
+acceleration into the arm law. Thus it includes configuration and velocity
+coupling while approximating the acceleration coupling $M_{ar}\ddot r$.
+The momentum-based identifier instead uses the full mass matrix and measured
+eight-coordinate velocity, which naturally includes arm--jaw cross terms without
+requiring acceleration differentiation.
+
+\subsection{Known payload: inertia update and smoothing}
+\label{sec:payload}
+A payload command specifies additional mass $m\in[0,0.6]$~kg and a TCP-frame
+CoM vector with norm at most 0.30~m. The model already contains the gripper;
+payload mass must not include it again. With fixed TCP-to-joint-6 placement
+$(R_{6e},p_{6e})$, the payload center is
+\begin{equation}
+ c_6=p_{6e}+R_{6e}c_e,\qquad s_6=mc_6.
+\end{equation}
+The implementation filters mass and first moment, not mass and CoM independently:
+\begin{align}
+ \alpha_m&=1-e^{-h_k/\tau_m},\quad \tau_m=0.03\ \mathrm{s},\\
+ m_f^+&=m_f+\alpha_m(m-m_f),&
+ s_f^+&=s_f+\alpha_m(s_6-s_f).
+\end{align}
+Here $h_k$ is the current controller period, nominally $h_c=1$~ms.
+For $m_f>10^{-7}$, $c_f=s_f/m_f$. A local isotropic inertia approximation is
+$I_{c,f}=m_f\rho^2I_3$, with $\rho=0.025$~m. Pinocchio adds this spatial inertia
+to the saved baseline joint-6 inertia, including the appropriate parallel-axis
+effect. Below the small-mass threshold it restores the baseline. The filter snaps
+to its target when mass and first-moment residuals are at most $10^{-3}$~kg and
+$10^{-4}$~kg\,m. Filtering first moment keeps gravity compensation well behaved
+when attaching or removing a load.
+
+During NORMAL, the change $\Delta g=g_{\mathrm{new}}-g_{\mathrm{old}}$ also removes
+an existing integral bias of the same sign, by no more than its magnitude.
+For example, if $\Delta g_i>0$ and $b_i>0$,
+$b_i^+=b_i-\min(b_i,\Delta g_i)$. This avoids retaining a learned gravity bias
+after the explicit model starts supplying it. It does not create an opposite bias.
+
+Payload commands require no active motion and measured speed at most 0.015~rad/s;
+SYSID disallows payloads. New motion clocks wait for payload smoothing to finish.
+The payload setting changes the controller's model only. It does not attach an
+object in MuJoCo or infer mass from a grasp: scene objects remain physical bodies,
+and the operator/program supplies the modeled carried load.
+
+\subsection{Independent finite-force gripper}
+The mechanically coupled jaws satisfy approximately $r_R=-r_L$ through an MJCF
+equality constraint. Define $q_g=(r_L-r_R)/2$, $v_g=(\dot r_L-\dot r_R)/2$.
+OPEN and CLOSE generate a bounded reference velocity
+\begin{equation}
+ v_{g,\mathrm{req}}=\sgn(q_{g,\mathrm{goal}}-q_{g,\mathrm{ref}})
+ \min\left(v_{g,\max},\sqrt{2a_{g,\max}|q_{g,\mathrm{goal}}-q_{g,\mathrm{ref}}|}\right).
+\end{equation}
+The reference velocity changes by at most $a_{g,\max}h_p$ per step. Position-reference
+windup is bounded by $F_{\max}/k_g$. The drive requests
+\begin{equation}
+ F^*=k_g(q_{g,\mathrm{ref}}-q_g)+d_g(v_{g,\mathrm{ref}}-v_g)
+       +(q_{\mathrm{bias},L}-q_{\mathrm{bias},R}),
+\end{equation}
+then applies a finite force--speed envelope using both measured jaw speeds.
+Nominal values are $k_g=4000$~N/m, $d_g=40$~N\,s/m, $F_{\max}=10$~N,
+$v_{g,\max}=0.05$~m/s, and $a_{g,\max}=0.5$~m/s$^2$.
+The 10~N is the single coupled motor's limit, not a 10~N-per-jaw guarantee.
+
+GRASPED requires inward contact force at both fingertips on the same external
+movable body, each at least 0.2~N, aligned with closing direction by cosine at
+least 0.7, with stationary jaws for 0.25~s. Losing that condition for 0.10~s returns
+to CLOSING. Endpoint success requires 0.15~s stationary settling; an unsuccessful
+travel times out after 8~s. STOP removes motor drive and does not lock the fingers.
+The arm ESTOP state does not automatically disable the gripper drive. This permits
+continued holding during an arm stop, while actual retention remains contact limited.
+
+\section{Kinematics and geometric validity}
+\label{sec:kinematics}
+\source{\sourcepath{kinematics/src/kinematics_engine.cpp}{lite6_kinematics/src/kinematics_engine.cpp};
+\code{kinematic_limits.yaml}, \code{ik_config.yaml}, and \sourcepath{robot.srdf}{lite6.srdf}.}
+
+\subsection{Forward kinematics and analytical inverse branches}
+Pinocchio evaluates the URDF transform chain
+$T_{0e}(q)=T_{01}(q_1)\cdots T_{56}(q_6)T_{6e}$.
+The analytical inverse routine targets the flange, so the public TCP target is
+converted by
+\begin{equation}
+ T_{06,d}=T_{0e,d}T_{6e}^{-1}.
+\end{equation}
+The generated closed-form expressions encode the actual robot geometry, including
+the 0.2435~m base offset, 0.2002~m upper-link offset, 0.087/0.22761~m elbow offsets,
+and 0.0625~m wrist offset. They enumerate eight nominal solutions through shoulder,
+elbow, and wrist sign choices. The wrist center used in the shoulder check is
+\begin{equation}
+ p_w=p_{06,d}-0.0625\,R_{06,d}e_z.
+\end{equation}
+A wrist center within $10^{-10}$~m of the base axis is rejected before division
+by its horizontal radius. Negative square-root arguments below $-10^{-5}$ become
+invalid branches; tiny negative roundoff is clamped to zero.
+
+\paragraph{A geometric reduction of the generated expressions.}
+The long symbolic expressions can be organized into the following shoulder,
+elbow, and wrist construction. This reduction uses the nominal fixed-axis
+rotations encoded in the analytical solver. The URDF contains small deviations
+from exact right-angle rotations, which the subsequent local correction resolves.
+Write $p_w=(x_w,y_w,z_w)$ and define
+\begin{equation}
+ r=\sqrt{x_w^2+y_w^2},\quad z=z_w-0.2435,\quad
+ L=0.2002,\quad b=0.087,\quad c=0.22761.
+\end{equation}
+For shoulder sign $\eta\in\{-1,+1\}$, use signed radial coordinate
+$\rho=\eta r$ and
+\begin{equation}
+ q_1=\operatorname{atan2}(\eta y_w,\eta x_w),\qquad
+ D=\frac{r^2+z^2+L^2-b^2-c^2}{2L},\qquad
+ \Delta=r^2+z^2-D^2.
+\end{equation}
+The two elbow choices $\epsilon\in\{-1,+1\}$ give
+\begin{align}
+ q_2&=\operatorname{atan2}(D,\epsilon\sqrt{\Delta})
+       -\operatorname{atan2}(z,\rho),\\
+ S&=L(c\sin q_2+b\cos q_2)-bz-c\rho,\\
+ C_e&=L(c\cos q_2-b\sin q_2)-cz+b\rho,\\
+ q_3&=q_2-\operatorname{atan2}(S,C_e).
+\end{align}
+Thus the shoulder/elbow part is a triangle closure with the elbow offset
+$(b,-c)$ retained explicitly. A significantly negative $\Delta$ is a geometric
+unreachability condition, rather than a numerical optimizer failing to converge.
+
+Let $R_{04}^{0}$ include the first three joint rotations and the fixed transform
+into joint 4, before applying $q_4$. The residual wrist rotation is
+\begin{equation}
+ W=(R_{04}^{0})\T R_{06,d}
+   =R_z(q_4)R_y(-q_5)R_z(q_6).
+\end{equation}
+For wrist sign $\nu\in\{-1,+1\}$ and $\sin q_5\neq0$, its two decompositions are
+\begin{align}
+ q_5&=\operatorname{atan2}(\nu\sqrt{1-W_{33}^2},W_{33}),\\
+ q_4&=\operatorname{atan2}(-\nu W_{23},-\nu W_{13}),\\
+ q_6&=\operatorname{atan2}(-\nu W_{32},\nu W_{31}).
+\end{align}
+The $2\times2\times2$ choices explain the eight nominal branches. At wrist
+singularity the decomposition loses uniqueness, so these formulas alone do not
+select a continuous wrist solution. Limits, reference-relative selection, local
+FK verification, and the requested singularity policy remain essential.
+
+For each raw angle $\bar q_i$, the admissible equivalents are
+$q_i=\bar q_i+2\pi k$, where
+\begin{equation}
+ k_{\min}=\left\lceil\frac{q_{i,\min}-\bar q_i}{2\pi}\right\rceil,
+ \quad k_{\max}=\left\lfloor\frac{q_{i,\max}-\bar q_i}{2\pi}\right\rfloor.
+\end{equation}
+Within that range, the integer nearest the reference joint value is selected.
+Surviving branches are ranked by
+\begin{equation}
+ c(q)=\sum_{i=1}^6 w_i(q_i-q_{i,\mathrm{ref}})^2,
+ \qquad w=(1.5,1.5,1.2,1,1,0.8).
+\end{equation}
+This preserves meaningful multi-turn coordinates; blindly wrapping all joints to
+$[-\pi,\pi]$ would introduce unnecessary jumps on joints 1, 4, and 6.
+
+\subsection{Local correction and acceptance pipeline}
+Analytical solutions are seeds, not automatically accepted answers. Each candidate
+passes finite-value and position-limit checks, optional branch-jump checks, local
+pose refinement, forward verification, optional singularity checks, and collision
+checks. Continuous IK rejects a raw candidate if any reference-relative change
+exceeds 0.5~rad. Diagnostics retain the first failing check per branch, so a rejected
+branch's reason is not an exhaustive list of every violated condition.
+
+The local correction uses
+$e=\log(T(q)^{-1}T_d)^\vee$ and a LOCAL Jacobian. Normalize translational rows
+and translational error by $\ell=0.25$~m. For $\widetilde J=U\Sigma V\T$,
+\begin{equation}
+ \Delta q=V\diag\left(\frac{\sigma_i}{\sigma_i^2+\lambda^2}\right)U\T\widetilde e,
+ \quad
+ \lambda=0.001+0.06\left[\frac{\max(0,0.05-\sigma_{\min})}{0.05}\right]^2.
+\end{equation}
+At most eight iterations are used, with each correction limited to 0.12~rad in
+infinity norm. Final acceptance requires TCP position residual at most
+$2\times10^{-4}$~m and rotation residual at most $2\times10^{-3}$~rad.
+Duplicate branches within $10^{-5}$~rad are removed. The correction compensates
+finite symbolic/model mismatch locally; it is not a globally searching numerical IK.
+
+\subsection{Singularity metric and collision world}
+The configured singularity measure is
+\begin{equation}
+ \widetilde J=\diag(\ell^{-1}I_3,I_3)J_{\mathrm{LWA}},\qquad
+ \sigma_{\min}(\widetilde J)\geq0.003.
+ \label{eq:singularity}
+\end{equation}
+The length scale makes translational and rotational rows comparable. Continuous
+Cartesian planning needs this condition because it inverts differential kinematics.
+Ordinary joint PTP planning can start or end at a Cartesian singularity; a singular
+TCP Jacobian does not itself make a bounded joint trajectory undefined.
+
+Coal uses URDF collision geometry, SRDF pair exclusions, and a $3\times3\times0.1$~m
+box centered at $(0,0,-0.05)$, whose top is the workbench plane $z=0$.
+This is a simplified collision environment. The cylinder and box in the MuJoCo
+scene are not incorporated as online planning obstacles, and scene decoration is
+not the planning world. Collision verification is discrete with joint-space
+subdivision, not continuous swept-volume certification.
+
+Each concurrent query owns its own Pinocchio data and Coal geometry-data workspace.
+Immutable model structures can be shared; mutable algorithm scratch data cannot.
+This separation is essential when compilation, preflight, and other callbacks run
+concurrently.
+
+\section{Trajectory planning and compilation}
+\label{sec:planning}
+\source{\sourcepath{studio_planner/src/}{lite6_studio_planner/src/}: \code{program_compiler.cpp},
+\code{curve_geometry.cpp}, \code{s_curve_solver.cpp}, \code{third_order_otg.cpp},
+\code{joint_pva_solver.cpp}, \code{topp_jerk_solver.cpp}, and
+\code{cartesian_collocation_solver.cpp}.}
+
+\subsection{Problem decomposition and planner selection}
+A geometric path specifies where the robot moves; timing specifies how fast it
+moves along that path. For a fixed path $q(u)$,
+\begin{align}
+ \dot q&=q'v_u,\\
+ \ddot q&=q''v_u^2+q'a_u,\\
+ \dddot q&=q'''v_u^3+3q''v_ua_u+q'j_u.
+ \label{eq:path-derivatives}
+\end{align}
+The curvature terms cannot be omitted: even constant path speed can produce large
+joint acceleration or jerk. Cartesian translation and angular velocity obey
+analogous relations,
+\begin{align}
+ v&=p'v_u,& a&=p''v_u^2+p'a_u,\\
+ \omega&=w_uv_u,& \alpha&=w_u'v_u^2+w_ua_u.
+\end{align}
+Here $w_u$ is the angular velocity per unit path parameter, not a vector of Euler
+angle derivatives.
+
+\begin{table}[htbp]
+\centering
+\caption{Actual routing in the compiler. PVA means position, velocity, acceleration.}
+\begin{tabularx}{\linewidth}{P{0.31\linewidth}Y}
+\toprule Request & Planning route \\
+\midrule
+Single MoveJ / MoveP & Straight joint line with phase-synchronized S-curve; MoveP first resolves a pose target through IK. \\
+Blended joint group & Joint polyline with septic corner blends, then third-order TOPP. \\
+MoveL / MoveC group & Cartesian line/circle geometry and blends, continuous IK spline, then third-order TOPP. \\
+Position-only joint MovePVA & Single-segment S-curve or $C^3$ joint spline plus TOPP; hard-bounded JointPVASolver fallback if spline overshoot violates joint bounds. \\
+Explicit joint PVA or duration & Bounded third-order OTG segments; optimize unspecified interior derivatives. \\
+Position-only Cartesian MovePVA & $SE(3)$ septic spline, continuous IK spline, then TOPP. \\
+Explicit Cartesian PVA or duration & Adaptive joint-space direct collocation with Cartesian constraints. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+MoveP is a pose-targeted joint motion, not a Cartesian straight line. MoveL is
+Cartesian linear motion; MoveC supports three-point and center/axis/angle forms.
+The debugging action exposes a subset and constructs the same motion AST directly,
+without serializing a DSL string. The result code \code{ERR_RUCKIG_FAILED}
+indicates a planning failure; it does not identify the native solver implementation.
+
+The configured joint limits are given in Table~\ref{tab:limits}. Cartesian limits
+are 1.0~m/s, 3.0~m/s$^2$, 2.5~rad/s, and 5.0~rad/s$^2$ for translation speed,
+translation acceleration, angular speed, and angular acceleration. No Cartesian
+jerk limit is configured. Programmed velocity, acceleration, and jerk scales are
+separate factors. Impedance blocks additionally cap joint reference speed at
+2.7~rad/s, below the controller's 3.0~rad/s measured-speed guard.
+
+\begin{table}[htbp]
+\centering
+\caption{Planning limits from \code{kinematic_limits.yaml}. Acceleration values are simulation tuning.}
+\label{tab:limits}
+\begin{tabular}{rrrrrr}
+\toprule Joint & $q_{\min}$ [rad] & $q_{\max}$ [rad] & $v_{\max}$ [rad/s] & $a_{\max}$ [rad/s$^2$] & $j_{\max}$ [rad/s$^3$]\\
+\midrule
+1 & $-6.28319$ & $6.28319$ & 3.14 & 8 & 200\\
+2 & $-2.617994$ & $2.617994$ & 3.14 & 6 & 200\\
+3 & 0 & $4.97419$ & 3.14 & 10 & 200\\
+4 & $-6.28319$ & $6.28319$ & 3.14 & 16 & 200\\
+5 & $-1.62316$ & $1.62316$ & 3.14 & 18 & 200\\
+6 & $-6.28319$ & $6.28319$ & 3.14 & 20 & 200\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Compiler stages and execution blocks}
+The compiler organizes work into lexical/syntax analysis, semantic analysis,
+planning, kinematic verification, and collision verification. It retains source
+line/column/statement metadata through the AST and into individual 1~kHz samples.
+An execution block carries its start/end joints, duration, rigid or impedance
+trajectory, source statements, and normalized path progress. Retaining this
+information supports live line highlighting, attributable diagnostics, replanning,
+and pause/resume.
+
+Consecutive compatible motions can be grouped for blending. Gripper, wait, payload,
+and mode boundaries produce discrete execution boundaries. STEP executes one
+compiled block, which may contain several blended source statements; it is not
+necessarily one line of code. Every trajectory block ends at rest. A nonzero
+terminal velocity or acceleration in MovePVA is warned about and replaced by zero.
+Only interior PVA constraints or an explicit segment duration select the explicit
+PVA route; explicitly writing terminal zero derivatives does not force that route.
+
+The parser is a bounded custom parser, not an interpreter of arbitrary Python or
+shell code. Resource limits include 256~KiB of source, 16,384 lines, bounded tokens
+and statements, and bounded diagnostic output. The compiler caps a program at
+512 blocks and 180,000 sampled trajectory points. These are admission/resource
+limits, not a statement that every input below them can be planned successfully.
+
+\subsection{Rest-to-rest S-curves and phase synchronization}
+\label{sec:scurve}
+A scalar S-curve uses seven possible jerk phases
+\begin{equation}
+ (j,0,-j,0,-j,0,j),\qquad
+ (T_j,T_a-2T_j,T_j,T_v,T_j,T_a-2T_j,T_j).
+\end{equation}
+Zero-duration phases collapse the profile to the shorter regimes. Over a phase of
+length $h$ with constant jerk $j$,
+\begin{equation}
+ \begin{bmatrix}q^+\\v^+\\a^+\end{bmatrix}
+ =\begin{bmatrix}q+vh+\tfrac12ah^2+\tfrac16jh^3\\
+ v+ah+\tfrac12jh^2\\a+jh\end{bmatrix}.
+ \label{eq:cubic-step}
+\end{equation}
+For distance $D$, positive limits $(V,A,J)$, and $VJ\geq A^2$, define
+$T_j=A/J$, $D_a=2A^3/J^2$, and $D_v=V(A/J+V/A)$.
+If $D\geq D_v$, the profile reaches $A,V$ and has cruise
+$T_v=(D-D_v)/V$. If $D_a\leq D<D_v$, it reaches $A$ but has no cruise, with
+\begin{equation}
+ V_p=\frac A2\left[\sqrt{(A/J)^2+4D/A}-A/J\right],\qquad T_a=A/J+V_p/A.
+\end{equation}
+For smaller motion, $T_j=(D/(2J))^{1/3}$ and $T_a=2T_j$.
+If $VJ<A^2$, velocity is reached before full acceleration; use
+$T_j=\sqrt{V/J}$ and $D_v=2VT_j$, or the same small-motion formula below that distance.
+
+For six-axis PTP, the code plans a single scalar stroke $s(t):0\rightarrow1$:
+\begin{equation}
+ q_i(t)=q_{i0}+\Delta q_i s(t),\quad
+ V_s=\min_{\Delta q_i\ne0}\frac{0.992\,s_vV_i}{|\Delta q_i|},
+\end{equation}
+and similarly $A_s,J_s$ with their respective scales. All axes share the same
+phase progress, preserving a straight line in joint space. This is stronger than
+merely giving six independently shaped profiles the same finish time.
+The finish time is rounded upward to a whole millisecond. Exact time dilation
+scales limits by $(\eta,\eta^2,\eta^3)$ for velocity, acceleration, and jerk, with
+$\eta=T_{\min}/T_{\mathrm{grid}}\leq1$. It never gains grid alignment by speeding up.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.94\linewidth]{s_curve_phases.pdf}
+\caption{An illustrative seven-phase scalar motion with distance 0.6~rad,
+$V=0.6$~rad/s, $A=2$~rad/s$^2$, and $J=20$~rad/s$^3$.
+Vertical guides mark phase boundaries. Position, velocity, and acceleration
+join continuously, while jerk switches between bounded values. These example
+limits expose all seven phases; they are not a robot benchmark or a replacement
+for the configured joint limits.}
+\label{fig:scurve}
+\end{figure}
+
+\subsection{Cartesian primitives and \texorpdfstring{$C^3$}{C3} blends}
+For a line segment, with $\xi\in[0,1]$,
+\begin{equation}
+ p(\xi)=p_0+\xi(p_1-p_0),\qquad
+ R(\xi)=R_0\exp\!\left(\xi\log(R_0\T R_1)\right).
+\end{equation}
+Its pseudo-length is $L=\max(10^{-6},\norm{p_1-p_0},\ell\theta)$, where
+$\theta=\norm{\log(R_0\T R_1)^\vee}$. It therefore supports pure orientation motion
+without a zero path length. Circular pieces use
+\begin{equation}
+ p(\xi)=c+\rho(\cos(\Theta\xi)e_x+\sin(\Theta\xi)e_y)+\xi h e_z.
+\end{equation}
+The axial term supports the center/axis geometry's axial displacement; $h=0$
+reduces to a planar circle. Orientation follows a rotation exponential; the
+center-angle route can retain an explicit rotation vector to avoid shortest-log
+wrapping of large commanded angles. Three-point circles validate distinct points,
+non-collinearity, radius, and arc order. The via point controls position; its
+orientation is ignored with a diagnostic when supplied.
+
+Corner blending trims neighboring primitives, generally limiting trim to 45\%
+of either adjacent segment. Oversized or ineffective radii produce
+\code{WARN_BLEND_CLAMPED} or \code{WARN_BLEND_IGNORED}. Near reversals beyond
+165 degrees are not admitted as ordinary blends because a near-hairpin needs a
+rest stop or a different path. Joint blending translates a requested TCP-space
+radius into joint-space trim using FK and TCP pseudo-arc-length calculations.
+
+A degree-seven Bezier segment
+$b(\xi)=\sum_{k=0}^7 \binom{7}{k}(1-\xi)^{7-k}\xi^kP_k$
+matches position and first three path derivatives at both ends. For length $L$,
+the incoming control points are
+\begin{align}
+ P_0&=p_0,&P_1&=p_0+\tfrac L7p'_0,\\
+ P_2&=p_0+\tfrac{2L}7p'_0+\tfrac{L^2}{42}p''_0,&
+ P_3&=p_0+\tfrac{3L}7p'_0+\tfrac{L^2}{14}p''_0+\tfrac{L^3}{210}p'''_0.
+\end{align}
+The outgoing points use the mirrored expressions, with odd derivatives negated.
+For straight joint lines the control points lie inside the corner triangle,
+so the convex-hull property prevents corner overshoot. That specific triangle
+claim should not be generalized to arbitrary curved Cartesian neighbors.
+
+Orientation blends extend the incoming and outgoing rotations to $R_1(s),R_2(s)$
+and interpolate their relative logarithm:
+\begin{equation}
+ R(s)=R_1(s)\exp\!\left(S_7(s/L)\log(R_1(s)\T R_2(s))\right),
+ \quad S_7(x)=35x^4-84x^5+70x^6-20x^7.
+ \label{eq:smoothstep}
+\end{equation}
+The first three derivatives of $S_7$ vanish at both endpoints. SO(3) left/right
+Jacobians and their derivatives produce angular velocity and acceleration
+consistently; Euler-angle interpolation would not preserve these relationships.
+The code checks the blend's relative rotation against a 2.6~rad chart margin at
+sampled locations. This is a finite chart-validity check, not a global guarantee
+against every possible logarithm singularity.
+
+\paragraph{Rotation derivatives used by timing constraints.}
+For $P=[\phi]_\times$, $\theta=\norm{\phi}$, the implemented left Jacobian is
+\begin{equation}
+ J_l(\phi)=I+\frac{1-\cos\theta}{\theta^2}P
+              +\frac{\theta-\sin\theta}{\theta^3}P^2,
+ \qquad J_r(\phi)=J_l(-\phi).
+\end{equation}
+Small-angle series evaluate the coefficients and their derivatives near zero,
+avoiding cancellation in $1-\cos\theta$ and $\theta-\sin\theta$.
+For a fixed base rotation $R_0$ and $R(s)=R_0\exp([\phi(s)]_\times)$,
+\begin{align}
+ w_s&=R_0J_l(\phi)\phi',\\
+ w_s'&=R_0\bigl(J_l'(\phi;\phi')\phi'+J_l(\phi)\phi''\bigr).
+\end{align}
+These are world-frame angular derivatives per unit geometric parameter.
+Actual angular acceleration is $w_s'\dot s^2+w_s\ddot s$.
+
+For the blend in Eq.~\eqref{eq:smoothstep}, the base $R_1(s)$ also moves.
+Let its constant body rate be $w_a$, the outgoing extension's body rate be
+$w_b$, $E=R_1\T R_2$, and $d=\log(E)^\vee$. The code evaluates
+\begin{align}
+ w_E&=w_b-E\T w_a,&d'&=J_r(d)^{-1}w_E,\\
+ w_E'&=w_E\times(E\T w_a),&
+ d''&=(J_r^{-1})'w_E+J_r^{-1}w_E'.
+\end{align}
+With $a(s)=S_7(s/L)$, use $\phi=ad$,
+$\phi'=a'd+ad'$, and $\phi''=a''d+2a'd'+ad''$. The final derivatives are
+\begin{align}
+ w_s&=R_1\bigl(w_a+J_l\phi'\bigr),\\
+ w_s'&=R_1\bigl(w_a\times(J_l\phi')+J_l'\phi'+J_l\phi''\bigr).
+\end{align}
+The cross-product term accounts for the moving base frame. Omitting it would
+give an incorrect angular-acceleration constraint during an orientation blend.
+
+\subsection{Lifting Cartesian geometry to a joint path}
+The compiler starts with knots at approximately 5~mm of Cartesian pseudo-length,
+including primitive boundaries. It follows the analytical IK branch with a local
+prediction and Newton correction. At each knot it solves
+\begin{equation}
+ Jq'=\begin{bmatrix}p'\\w_u\end{bmatrix},\qquad
+ Jq''=\begin{bmatrix}p''\\w_u'\end{bmatrix}-J'(q;q')q'.
+\end{equation}
+The nodal third derivative is a finite difference of the analytically computed
+$q''$, using central differences internally and one-sided formulas at endpoints.
+A septic Hermite joint spline matches these nodal derivatives. Thus the spline is
+$C^3$ by construction, while its relation to the original Cartesian path is an
+approximation, particularly near higher-derivative changes.
+
+At each interval's quarter, midpoint, and three-quarter locations, FK is compared
+with the exact Cartesian geometry. Intervals failing 5~micrometers position or
+$5\times10^{-5}$~rad orientation residual are refined, up to six passes and a
+bounded knot budget. The refinement checks interpolation accuracy, not collision
+clearance. Collision and kinematic audits remain separate stages.
+
+\subsection{Native third-order state-to-state OTG}
+\label{sec:otg}
+The native OTG handles states $(q,v,a)$ under asymmetric bounds
+\begin{equation}
+ q_{\min}\leq q\leq q_{\max},\quad v_{\min}\leq v\leq v_{\max},\quad
+ a_{\min}\leq a\leq a_{\max},\quad |j|\leq J.
+\end{equation}
+It stores exact piecewise-constant-jerk phases using Eq.~\eqref{eq:cubic-step}.
+Position extrema are found from roots of the quadratic velocity inside each
+phase, so the per-profile position check is stronger than checking phase endpoints.
+
+The unconstrained-position solver enumerates extremal phase families and their
+sign/time-reversal variants. It includes full-limit profiles, reduced-jerk families,
+acceleration plateaus, and middle-velocity cruise families. Polynomial equations
+are solved with fixed-degree routines, root isolation, and Brent searches, followed
+by endpoint and bound revalidation in floating-point arithmetic.
+
+For a specified duration $T$, it also computes minimum and maximum reachable
+displacements $d_{\min}(T),d_{\max}(T)$. If the desired displacement lies between
+them, a convex combination of equal-duration extremal profiles provides a
+completeness fallback for that unconstrained linear triple-integrator problem:
+\begin{equation}
+ q_\alpha(t)=(1-\alpha)q_{\min}(t)+\alpha q_{\max}(t),\qquad
+ \alpha=\frac{d_d-d_{\min}}{d_{\max}-d_{\min}}.
+\end{equation}
+The endpoint velocities/accelerations match and the derivative bounds are convex.
+The resulting candidate is still checked for numerical error and position limits.
+
+Feasible duration sets can have blocked intervals: $T\geq T_{\min}$ alone does
+not imply feasibility for arbitrary nonzero endpoint derivatives. The solver
+classifies intervals between critical durations, and multi-axis synchronization
+skips the union of the axes' blocked intervals before solving all axes at a common
+duration. Exact duration, minimum duration, discrete timing, independent timing,
+and phase synchronization are exposed by the native API. Production joint PVA
+planning primarily uses synchronized position control on a 1~ms grid. The phase
+route requires compatible collinear endpoint derivatives; otherwise the solver
+continues with time synchronization. The velocity API specifies terminal velocity
+and acceleration, not a target position.
+
+\paragraph{Position boundaries and braking feasibility.}
+Checking only $q\in[q_{\min},q_{\max}]$ is insufficient: a state near a wall may
+be unable to brake before crossing it. The code computes forward and reverse
+braking excursions using maximum opposing jerk followed, if needed, by bounded
+acceleration. For instance, during a downward jerk phase the first zero velocity
+occurs at
+\begin{equation}
+ t_* = \frac{a+\sqrt{a^2+2Jv}}{J},\qquad
+ q_* = q+vt_*+\tfrac12at_*^2-\tfrac16Jt_*^3,
+\end{equation}
+when this root lies within the phase. If acceleration reaches its bound first,
+the remaining excursion includes $v_1^2/(2A_{\mathrm{brake}})$.
+
+If an otherwise feasible profile crosses a position wall, the bounded solver
+searches split trajectories through $(q_{\mathrm{wall}},0,a_b)$, including
+zero-acceleration boundary dwell and inward-acceleration contact. These are finite
+numerical searches with depth and duration budgets. Consequently the API separates
+\code{INFEASIBLE} from \code{SEARCH_FAILED}. A failed bounded search is not a
+proof that no admissible trajectory exists, and its best duration is not a
+certified global minimum over all position-constrained trajectories.
+
+\subsection{Multi-waypoint joint PVA optimization}
+Pinned waypoint velocities and accelerations remain fixed; unspecified interior
+derivatives become optimization variables. Initial and final states are at rest.
+For each segment, the lower layer asks the bounded OTG for a synchronized
+six-axis profile, respecting any supplied duration after grid conversion.
+The upper layer minimizes total synchronized segment duration, with a small
+$10^{-4}$ weighted sum of individual-axis durations as a tie-breaker.
+
+The optimization is deterministic and has four stages:
+\begin{enumerate}
+\item Construct candidates from a clamped cubic spline, direction-preserving
+time-weighted Catmull--Rom velocities, and zero free derivatives. Project only free
+coordinates into forward/reverse braking-feasible sets. Tight-duration cases can
+run a feasibility-restoration search.
+\item Improve individual-axis chains using projected L-BFGS.
+\item Optimize coupled axes using a log-sum-exp smooth approximation to the
+maximum individual duration. A change at one waypoint affects only its two
+neighboring segment oracles, keeping finite-difference gradient work local.
+\item Polish using the actual synchronized, blocked-interval-aware objective,
+coordinate steps, and extrapolation. Finally solve all segments again on the
+1~ms grid and sample their exact profiles.
+\end{enumerate}
+This is a structured local search over free derivatives. The exactness of a
+single segment's phase evaluation does not imply globally optimal waypoint
+derivatives. A specified terminal nonzero PVA is also not preserved, because the
+compiler's block-rest contract takes precedence and emits a warning.
+
+\subsection{Third-order TOPP: reachability initialization}
+\label{sec:topp}
+For a fixed geometric path, the time objective is
+\begin{equation}
+ \min T=\int_0^1\frac{1}{v_u(u)}\dd u,
+ \qquad v_u\geq0,
+\end{equation}
+subject to the joint and, when supplied, Cartesian constraints induced by
+Eq.~\eqref{eq:path-derivatives}. The implemented method first builds a second-order
+reachability initialization, following the backward-controllable/forward-greedy
+idea of TOPP-RA~\cite{toppra}, then solves a third-order transcription.
+
+Let $x=v_u^2$, $a_u=\ddot u$. On a geometric interval $\Delta u_i$,
+\begin{equation}
+ x_{i+1}=x_i+2\Delta u_i a_{u,i},\qquad
+ -A_k\leq q'_k a_{u,i}+q''_kx_i\leq A_k.
+\end{equation}
+Velocity limits produce an upper bound on $x_i$. Cartesian acceleration norm
+constraints are conservatively approximated by a 16-sided inscribed polygon in
+the two-dimensional plane spanned by the tangent and curvature vectors. The
+backward pass projects linear constraints to obtain intervals of speeds that can
+still reach the terminal rest state. The forward pass selects the greatest
+admissible acceleration leading into the next controllable interval.
+
+This is an initializer for the third-order problem. It does not enforce jerk and
+should not be interpreted as a certified global lower bound for every original
+continuous problem: it uses a discretized path and a conservative polygon
+approximation. Both sides of piece boundaries are considered when derivatives or
+programmed scales change.
+
+\subsection{Third-order TOPP: nonlinear transcription and solution}
+At node $i$, optimize scalar speed $v_i$ and acceleration $a_i$; each interval
+has duration $h_i>0$ and constant scalar jerk $j_i=(a_{i+1}-a_i)/h_i$.
+Exact cubic dynamics give two equality constraints:
+\begin{align}
+ v_{i+1}-v_i&=\tfrac12(a_i+a_{i+1})h_i,\\
+ u_{i+1}-u_i&=\tfrac12(v_i+v_{i+1})h_i
+               +\tfrac1{12}(a_i-a_{i+1})h_i^2.
+ \label{eq:topp-equalities}
+\end{align}
+The objective is $\sum_i h_i$; $v_0=a_0=v_N=a_N=0$.
+At nodes and selected interval locations the solver constrains
+\begin{align}
+ |q'_kv_i|&\leq V_k,\\
+ |q''_kv_i^2+q'_ka_i|&\leq A_k,\\
+ |q'''_kv_i^3+3q''_kv_ia_i+q'_kj_i|&\leq J_k,
+\end{align}
+and Cartesian speed/acceleration norms when a Cartesian path is supplied.
+Pure joint paths passed with a null Cartesian-path pointer do not receive a
+separate TCP speed cap merely because the function also accepts Cartesian-limit
+configuration.
+
+The nonlinear program is solved with a primal-dual interior-point method (IPM).
+Inequalities $g(z)\leq0$ use positive slacks $s$ and multipliers $\lambda$:
+\begin{equation}
+ g(z)+s=0,\quad s>0,\quad \lambda>0,\quad S\lambda\simeq\mu\bm1.
+\end{equation}
+Condensing slack equations adds terms such as
+$G\T S^{-1}\Lambda G$ to the primal block. Interleaving
+$[v_i,a_i,h_i,y_{1i},y_{2i}]$ yields a KKT system with half-bandwidth six.
+Regularized quasi-definite $LDL\T$ factorization costs $O(NB^2)$ for fixed
+bandwidth $B$, rather than dense cubic cost in the knot count. Scratch storage
+and a canonical inequality visitor are reused within IPM iterations.
+
+More explicitly, let $c(z)=0$ collect cubic defects, $A_c=\partial c/\partial z$,
+$G=\partial g/\partial z$, and let $H$ denote the assembled Lagrangian Hessian.
+With $r_d=\nabla f+A_c\T y+G\T\lambda$, $r_p=g+s$, and
+$r_\mu=S\lambda-\mu\bm1$, eliminating the slack and inequality-dual steps gives
+the schematic regularized system
+\begin{equation}
+ \begin{bmatrix}
+ H+G\T S^{-1}\Lambda G+\delta_wI&A_c\T\\
+ A_c&-\delta_cI
+ \end{bmatrix}
+ \begin{bmatrix}\Delta z\\\Delta y\end{bmatrix}
+ =\begin{bmatrix}
+ -r_d+G\T S^{-1}(r_\mu-\Lambda r_p)\\-c
+ \end{bmatrix},
+ \qquad \Lambda=\diag(\lambda).
+\end{equation}
+This equation describes the elimination algebra before the code's variable and
+constraint scaling. The remaining steps satisfy
+$\Delta s=-r_p-G\Delta z$ and
+$\Delta\lambda=S^{-1}(-r_\mu-\Lambda\Delta s)$.
+Fraction-to-boundary bounds keep slack, multipliers, interior path speeds, and
+durations positive. The primal regularization is increased when the banded
+factorization does not have the required inertia; a failed factorization does
+not become an unchecked trajectory.
+
+A filter line search balances constraint violation and barrier objective, rather
+than accepting every Newton step. Equality polishing reduces cubic defects before
+sampling. Midpoint geometry is frozen within each subproblem; the actual time
+midpoints of the updated cubic are then recomputed, with up to four correction
+passes. Therefore even a KKT-converged result refers to the solved numerical
+subproblem, not a proof of global continuous-time optimality.
+
+Barrier reduction is monotone once the current subproblem is sufficiently solved:
+$\mu^+=\max(10^{-8},\min(0.2\mu,\mu^{1.4}))$. Acceptance distinguishes equality
+defects, positive inequality violations, slack consistency, scaled stationarity,
+and complementarity. For example, one optimality exit requires their combined
+scaled residual below $2\times10^{-5}$, equality residual below $10^{-6}$, and
+inequality violation below $10^{-5}$. These are numerical residuals in the
+solver's scaled problem, not SI-unit robot tracking tolerances. The separate
+physical trajectory audit is therefore necessary even after an optimality exit.
+
+The adaptive grid begins with roughly 64--300 intervals, pins piece boundaries,
+and adds graded rest-boundary intervals. Violating intervals are refined, with a
+nominal 1,400-interval threshold and up to 12 refinement passes. Internal planning
+uses 0.996 of the scaled limits; verification uses a 0.999 margin. Checks include
+1~kHz samples, quarter-interval samples, and interior scalar-speed extrema.
+Scalar monotonicity is separately checked inside cubic intervals. The finite
+joint/Cartesian checks do not establish continuous-time bounds everywhere.
+
+An accepted trajectory must pass the implemented feasibility checks. If the
+solver exits with acceptable primal residuals before dual/complementarity
+convergence, it reports \code{WARN_TOPP_SUBOPTIMAL}, including residual information.
+The final sampled duration is rounded upward to the 1~ms endpoint grid and the
+terminal sample is at rest. TOPP's own 300~s ceiling is further constrained by
+the compiler's program-wide point budget.
+
+\subsection{Explicit Cartesian PVA by direct collocation}
+\label{sec:collocation}
+Explicit Cartesian velocities, accelerations, or durations generally cannot be
+met by choosing only a scalar time law for a preselected curve. The collocation
+route therefore optimizes joint motion itself between Cartesian waypoint
+constraints. It is not a promise of straight-line TCP interpolation between those
+waypoints.
+
+\paragraph{IK chains and pinned derivatives.}
+The solver constructs waypoint IK candidates, expands suitable $2\pi$ wraps,
+and performs dynamic programming over branch chains. Candidate evaluation includes
+limits, singularity, collision checks, and penalties for problematic connecting
+midpoints or wrist sign changes. Up to three chains are tried. At a pinned twist
+and classical acceleration,
+\begin{equation}
+ \dot q_k=J(q_k)^{-1}V_k,\qquad
+ \ddot q_k=J(q_k)^{-1}(A_k-\dot J(q_k,\dot q_k)\dot q_k).
+\end{equation}
+Singularity and derivative-limit checks precede optimization; an infeasible pinned
+condition is not repaired by silently changing the requested derivative.
+
+\paragraph{Decision variables and constraints.}
+Each mesh node contains $(q_i,v_i,a_i)\in\R^{18}$. Segment duration $T_s$ is either
+fixed or free, and each interval uses $h_i=\gamma_iT_s$, with
+$\sum_{i\in s}\gamma_i=1$. The six-dimensional counterparts of
+Eq.~\eqref{eq:topp-equalities} are
+\begin{align}
+ v_{i+1}-v_i&=\tfrac12(a_i+a_{i+1})h_i,\\
+ q_{i+1}-q_i&=\tfrac12(v_i+v_{i+1})h_i
+                       +\tfrac1{12}(a_i-a_{i+1})h_i^2.
+\end{align}
+Joint box bounds, interval jerk bounds, TCP translational/angular speed and
+classical acceleration bounds, and a smooth singularity constraint are enforced.
+The objective combines free segment durations with a weighted normalized
+integrated squared jerk, whose interval contribution has the form
+\begin{equation}
+ w_j\sum_k\frac{(a_{i+1,k}-a_{i,k})^2}{h_iJ_k^2}.
+\end{equation}
+With fixed durations the time term is constant, while the regularizer still
+selects smoother solutions.
+
+\paragraph{Analytical derivatives and singularity proxy.}
+Pinocchio provides point classical-acceleration and frame derivative terms.
+Using spatial linear acceleration as though it were classical TCP acceleration
+would omit the required frame-motion terms. For the normalized Jacobian, define
+\begin{equation}
+ H=\widetilde J\widetilde J\T+\epsilon I,\quad \epsilon=10^{-10},\qquad
+ \sigma_h=[\tr(H^{-1})]^{-1/2}.
+\end{equation}
+Its derivative follows from $\mathrm dH^{-1}=-H^{-1}(\mathrm dH)H^{-1}$:
+\begin{equation}
+ \frac{\partial\sigma_h}{\partial q_m}
+ =\sigma_h^3\left\langle H^{-2}\widetilde J,
+              \frac{\partial\widetilde J}{\partial q_m}\right\rangle_F.
+\end{equation}
+For serial revolute LWA Jacobian columns $J_j=[v_j\T,w_j\T]\T$, the code uses
+\begin{equation}
+ \frac{\partial J_j}{\partial q_m}=
+ \begin{cases}[w_m\times v_j;\ w_m\times w_j],&m<j,\\
+ [w_j\times v_m;\ 0],&m\geq j.
+ \end{cases}
+\end{equation}
+Without regularization, the harmonic singular-value proxy is no larger than
+$\sigma_{\min}$. With $\epsilon>0$, this strict bound on the unregularized
+singular value does not hold at every configuration; the final sampled audit
+checks the actual singular value separately.
+
+\paragraph{Numerical structure and fallback.}
+There are 18 primal node variables and 12 interval equality multipliers, giving
+an interleaved banded core of half-bandwidth 30. Free segment durations form a
+small dense border. The solver factors the regularized core and handles that
+border through a Schur complement. Exact cubic-dynamics derivatives are combined
+with positive-semidefinite Gauss--Newton approximations for nonlinear task
+constraints, filter line search, and feasibility restoration.
+
+For a bordered Newton system
+\begin{equation}
+ \begin{bmatrix}K&B\\B\T&D\end{bmatrix}
+ \begin{bmatrix}\Delta x\\\Delta T\end{bmatrix}
+ =\begin{bmatrix}r_x\\r_T\end{bmatrix},
+\end{equation}
+the duration solve is
+$(D-B\T K^{-1}B)\Delta T=r_T-B\T K^{-1}r_x$, followed by
+$\Delta x=K^{-1}(r_x-B\Delta T)$. Here $K^{-1}$ means repeated banded solves,
+not construction of a dense inverse. This preserves the local node coupling
+while allowing one free duration to affect every interval in its segment.
+
+The warm start uses native joint PVA where possible, with Cartesian-guided
+continuous-IK and Hermite alternatives. Mesh intervals with 1~kHz violations are
+bisected and solved again. Free durations are then rounded upward to milliseconds
+and polished at fixed duration so waypoints land on control ticks. Collision
+checking can trigger another IK chain or insertion of a collision-free intermediate
+pose displaced vertically, radially, or laterally from a chord midpoint. These
+are bounded recovery searches, not a general complete obstacle-avoidance planner.
+Primal-feasible early exits produce \code{WARN_COLLOCATION_SUBOPTIMAL}.
+
+The solved cubic joint trajectory is wrapped as an immutable Cartesian path for
+later resume. Its FK geometry is retained, rather than replacing the solved
+motion with a new straight line between its original waypoints.
+
+\subsection{Verification and controller-facing samples}
+The common final verifier checks every stored sample for finite PVA, joint
+position/velocity/acceleration bounds, monotone time, and finite-difference jerk
+when enabled. Its jerk comparison permits the explicit numerical tolerance
+$1.001J_i+10^{-3}$. Collision checks evaluate every 1~ms configuration and subdivide
+an intersample joint step whenever its maximum component exceeds 0.04~rad.
+When requested, this common verifier checks singularity every tenth sample and at
+the endpoint. The explicit Cartesian collocation audit additionally checks
+Cartesian quantities and singularity at every millisecond.
+
+Programmed per-segment scales and Cartesian bounds are enforced within the
+appropriate planning solver and dedicated pause checks; the common final verifier
+primarily checks physical joint limits. These are complementary layers, not one
+identical universal audit. The controller also validates incoming sample shape,
+timing, bounds, and PVA consistency (Section~\ref{sec:admission}).
+
+\paragraph{Geometry smoothness versus time smoothness.}
+A $C^3$ geometric path means $q(u)$ has continuous derivatives through $q'''(u)$.
+It does not alone make time-domain jerk continuous. The S-curve, OTG, TOPP, and
+cubic collocation representations permit jumps in piecewise-constant joint jerk
+or, for TOPP, scalar timing jerk. Their reconstructed trajectories normally preserve continuous position,
+velocity, and acceleration across phase boundaries, with bounded one-sided jerk.
+At a timing boundary, Eq.~\eqref{eq:path-derivatives} gives
+\begin{equation}
+ [\dddot q]^+_-=q'(u)[j_u]^+_-
+\end{equation}
+when geometric derivatives and $v_u,a_u$ are continuous. Thus a jerk bound is a
+third-order constraint, not a fourth-order snap constraint or a guarantee of
+jerk continuity. Moreover, the controller holds received PVA samples between
+ticks; continuity here describes the solver's underlying reconstruction, not
+a continuously interpolated reference inside the control update.
+
+\subsection{Pause splicing, fallback braking, and resume}
+\label{sec:pause}
+A rigid pause first tries to replace the remaining reference with a slowing
+reparameterization of the existing trajectory. Let $q_o(\tau)$ denote the original
+reference, reconstructed between neighboring 1~ms samples by one consistent
+quintic Hermite polynomial matching both endpoints' PVA. Set
+\begin{align}
+ x&=(t-t_s)/T_d, & \sigma(x)&=1-S_7(x),\\
+ \tau(t)&=t_s+T_d\left[x-7x^5+14x^6-10x^7+\tfrac52x^8\right],\\
+ q(t)&=q_o(\tau(t)),&\dot q&=\dot q_o\sigma,\\
+ \ddot q&=\ddot q_o\sigma^2+\dot q_o\dot\sigma.
+\end{align}
+At entry $\sigma=1$ and its first derivatives vanish; at the end $\sigma=0$.
+The stop consumes exactly $T_d/2$ of original trajectory time. The first tail
+sample is copied verbatim from the parent, ensuring a PVA-compatible switch.
+The peak $|\dot\sigma|$ is $2.1875/T_d$, which supplies an initial duration
+estimate using 80\% of available acceleration. The implementation increases
+candidate duration by a factor 1.12, up to 48 attempts, and checks scaled joint
+velocity, acceleration, discrete jerk, and all accepted-candidate Cartesian
+samples where applicable.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{pause_time_scaling.pdf}
+\caption{The pause splice slows the original reference clock without replacing
+its path. The clock-rate integral is $1/2$, so a pause lasting $T_d$ consumes
+$T_d/2$ of original reference time. This graph describes the candidate time
+scaling; the implementation still checks acceleration, jerk, remaining time,
+and the selected stopping-duration budget before accepting it.}
+\label{fig:pause-clock}
+\end{figure}
+
+The candidate is constrained to a fast stop, at most 1.2~s and within the available
+remaining motion. Near an endpoint, \code{LET_FINISH} can permit the programmed
+stop to complete when the remaining motion is at most 0.35~s. Otherwise failure
+falls back to controller cancellation/braking. The fallback is a controlled stop
+but does not preserve the original geometric path. Impedance trajectories and
+alignment goals use their cancellation path rather than the rigid splice.
+
+The splice service identifies the parent action UUID, controller incarnation,
+and switch time; the real-time loop atomically adopts or rejects the pending tail.
+A timeout can leave adoption uncertain. Studio reconciles late responses and the
+actual completion before selecting a resume location; it must not assume that
+the original block finished just because its action returned after a timeout.
+
+Resume starts from measured rest. It finds a nearby original reference sample in
+a bounded local search, with a forward extension that stops after leaving a close
+distance valley to reduce confusion on loops. Retained Cartesian paths and
+blended joint paths are restricted to their remaining interval and retimed from
+rest. Generic sampled joint-PVA motion is reconstructed with an arc-spaced spline,
+so this branch is approximate. If actual rest differs from the selected path
+point, a verified joint S-curve rejoin is inserted, capped at 30\% scales for a
+pure correction. This rejoin can depart from the original path. Resume preserves
+the retained remaining geometry where available, not the original absolute time
+schedule or every original PVA/duration constraint.
+
+After an impedance block, the measured endpoint can be compliantly displaced.
+Studio can replan a following block from that actual pose. Reusing a nominal
+compiled start blindly would otherwise introduce a discontinuity at the block
+boundary.
+
+\section{Arm control laws and execution semantics}
+\label{sec:control}
+\source{\sourcepath{controllers/src/ctc_controller.cpp}{lite6_controllers/src/ctc_controller.cpp},
+\code{compliance_control.cpp}, \code{impedance_trajectory.cpp},
+\code{trajectory_execution.cpp}; \code{ros2_controllers.yaml} and
+\code{controllers_compliance_mode.yaml}.}
+
+\subsection{The real-time cycle and mode partition}
+Figures~\ref{fig:ctc-block}--\ref{fig:compliance-block} show the closed-loop
+signal paths for the main control laws. Summing junctions carry explicit signs;
+solid arrows denote signals, green paths denote measured feedback/model inputs,
+and orange paths denote retained bias and anti-windup. Filled dots indicate
+branches; an unmarked line crossing is not a connection. Landscape pages keep
+the equations legible. Figure~\ref{fig:cycle-order} separately records software
+execution order.
+
+The controller obtains arm position and velocity from one hardware snapshot,
+checks finite values, fills the eight-coordinate dynamics state, updates payload
+inertia, and invalidates per-cycle dynamics caches. It then processes commands and
+emergency requests, advances rigid/impedance references, checks relevant safety
+conditions, and chooses the mode's control law. Total torque is clipped before
+hardware writes. Only after successful writes does the controller complete a
+trajectory cycle, publish the reference shadow, and attempt status publication.
+An exception is converted into a controller fault rather than allowed to unwind
+through the control-manager update call.
+
+\begin{table}[htbp]
+\centering
+\caption{Controller modes are separate from supervisor states.}
+\begin{tabularx}{\linewidth}{P{0.28\linewidth}Y}
+\toprule Mode & Main behavior \\
+\midrule
+\code{NORMAL} & Computed torque, reference-directed friction feedforward, bounded torque integral, optional trajectory effort feedforward.\\
+\code{SYS_ID} & Computed torque with known armature; friction feedforward and integral bias disabled.\\
+\code{ESTOP} & Decelerating joint reference and active model-based braking/holding; no ordinary friction feedforward; retained integral bias with anti-windup.\\
+Joint impedance & Gravity compensation plus joint spring/damper and soft-limit walls.\\
+Cartesian impedance & Gravity compensation plus Cartesian spring/damper, wrench feedforward if retained, and regularized joint damping.\\
+\code{TEACH} & Gravity compensation plus inertia-scaled joint damping and soft-limit walls.\\
+Cartesian impedance trajectory & Moving task equilibrium, twist-error damping, dynamic and gated friction feedforward.\\
+Compliance stopping & Bounded transition from moving compliance to rest, then measured-pose recapture into NORMAL.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{NORMAL computed-torque control}
+\label{sec:ctc}
+Define $e=q_d-q$, $\dot e=\dot q_d-\dot q$ and the virtual acceleration
+\begin{equation}
+ a^*=\ddot q_d+K_pe+K_v\dot e.
+ \label{eq:virtual-acc}
+\end{equation}
+The actual model call is RNEA at measured $Q,\dot Q$, with desired arm acceleration
+$a^*$ and zero jaw acceleration. Before transition limiting and magnitude clipping,
+the NORMAL torque is
+\begin{equation}
+ \tau^*=[\operatorname{RNEA}(Q,\dot Q,[a^*;0;0])]_a
+       +Aa^*+\widehat\tau_f(\dot q_d)+b+\tau_{\mathrm{point}}+b_{\mathrm{rec}}.
+ \label{eq:ctc}
+\end{equation}
+The configured diagonal gains are $K_p=3000I$, $K_v=100I$. Friction feedforward is
+\begin{equation}
+ \widehat\tau_{f,i}=F_{v,i}\dot q_{d,i}
+                  +F_{c,i}\tanh(300\dot q_{d,i}),
+\end{equation}
+with $F_v=(1,1,0.5,0.2,0.1,0.05)$ and
+$F_c=(1.5,1.5,1,0.5,0.2,0.1)$. Direction follows desired velocity, not a noisy
+measured sign. This model compensates the sliding regime; it does not estimate
+or cancel the LuGre bristle state at rest.
+
+\begin{landscape}
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+\node[ctlheading] at (0,4.1)
+ {NORMAL computed-torque control \enspace / \enspace nominal 1 kHz};
+\node[ctlsection] at (0,3.4) {TORQUE PATH AND MEASURED FEEDBACK};
+\node[ctlblock,text width=18mm] (ref) at (1.1,0)
+ {PVA hold\\$q_d,v_d,a_d$};
+\node[ctlsum] (err) at (3.2,0) {$\Sigma$};
+\node[ctlblock,text width=29mm] (pd) at (5.7,0)
+ {Virtual acceleration\\$a^*=a_d+K_pe+K_ve_v$};
+\node[ctlmodel,text width=43mm] (id) at (10.4,0)
+ {Measured-state RNEA\\$\tau_R=[\mathrm{RNEA}(Q,\dot Q,[a^*;0;0])]_a$\\[2pt]
+ Armature compensation\\$\tau_A=Aa^*$};
+\node[ctlblock,draw=teal!65!black,fill=teal!3,text width=43mm] (fric) at (10.4,2.5)
+ {Friction feedforward\\$\widehat\tau_f=F_vv_d+F_c\tanh(300v_d)$};
+\node[ctlblock,text width=40mm] (extra) at (17.2,2.5)
+ {Eligible point effort $\tau_{\mathrm{point}}$\\and recovery bias $b_{\mathrm{rec}}$};
+\node[ctlsum] (sum) at (14.4,0) {$\Sigma$};
+\node[ctllimit,text width=21mm] (slew) at (16.7,0)
+ {Transition\\slew\\inactive: bypass};
+\node[ctllimit,text width=21mm] (clip) at (19.8,0)
+ {Effort saturation\\$\clip(\widetilde\tau,\pm\tau_{\max})$};
+\node[ctlplant,text width=25mm] (plant) at (23,0)
+ {MuJoCo arm plant\\10 kHz; LuGre\\command hold};
+\node[ctlplant,text width=43mm,minimum height=8mm] (model) at (10.4,-1.8)
+ {Sampled $Q,\dot Q$\\filtered payload model};
+\draw[ctlsignal] (ref)--node[ctllabel,above=2pt]{$q_d,v_d$}(err);
+\node[font=\scriptsize] at (2.78,-.18) {$+$};
+\node[font=\scriptsize] at (2.94,-.43) {$-$};
+\draw[ctlsignal] (err)--node[ctllabel,above=2pt]{$e,e_v$}(pd);
+\draw[ctlsignal] (ref.north)--(1.1,1.35)--(5.7,1.35)--node[ctllabel,right]{$a_d$}(pd.north);
+\draw[ctlsignal,draw=teal!65!black] (1.1,1.35)--(1.1,2.5)--node[ctllabel,above=2pt]{$v_d$}(fric.west);
+\node[ctltap] at (1.1,1.35) {};
+\draw[ctlsignal] (pd)--node[ctllabel,above=2pt]{$a^*$}(id);
+\draw[ctlfeedback] (model)--(id);
+\draw[ctlsignal] (id)--node[ctllabel,above=2pt]{$\tau_R+\tau_A$}(sum);
+\draw[ctlsignal,draw=teal!65!black] (fric.east)--(13.4,2.5)--(13.4,.8)--(sum.north west);
+\draw[ctlsignal] (extra.west)--(14.4,2.5)--(sum.north);
+\node[ctlport,text=orange!65!black] (bnow) at (14.4,-1.8) {$b[k]$};
+\draw[ctlaw] (bnow)--(sum.south);
+\draw[ctlsignal] (sum)--node[ctllabel,above=2pt]{$\tau^*$}(slew);
+\draw[ctlsignal] (slew)--node[ctllabel,above=2pt]{$\widetilde\tau$}(clip);
+\draw[ctlsignal] (clip)--node[ctllabel,above=2pt]{$\tau[k]$}(plant);
+\draw[ctlfeedback] (plant.south)--(23,-2.8)--(3.2,-2.8)--(err.south);
+\node[ctllabel,text=green!35!black] at (12.4,-2.8)
+ {Measured $(q[k],\dot q[k])$ via coherent hardware snapshot};
+
+\draw[black!15] (0,-3.45)--(24.4,-3.45);
+\node[ctlsection] at (0,-3.85) {BIAS MEMORY AND LIMITING RESIDUALS};
+\node[ctlmemory,text width=42mm] (residual) at (3,-5.4)
+ {Limiting residuals\\$\delta_s=\widetilde\tau-\tau^*$\\$\delta_a=\tau-\widetilde\tau$};
+\node[ctlmemory,text width=59mm] (update) at (10.5,-5.4)
+ {Bounded bias update\\$u_b=\chi K_Ie+K_{\mathrm{aw}}\delta_a+r_s$\\
+ $b[k+1]=\clip(b[k]+h_ku_b,\pm b_{\max})$};
+\node[ctlmemory,text width=12mm] (delay) at (16.1,-5.4) {$z^{-1}$};
+\node[ctlport,text=orange!65!black] (bout) at (18.6,-5.4) {$b[k]$};
+\node[ctlport] (ein) at (10.5,-4.35) {$e[k]$};
+\draw[ctlaw] (residual)--node[ctllabel,above=2pt]{$\delta_s,\delta_a$}(update);
+\draw[ctlaw] (ein)--(update);
+\draw[ctlaw] (update)--node[ctllabel,above=2pt]{$b[k+1]$}(delay);
+\draw[ctlaw] (delay)--(bout);
+\draw[ctlaw] (17.5,-5.4)--(17.5,-6.65)--(10.5,-6.65)--(update.south);
+\node[ctltap,orange!65!black] at (17.5,-5.4) {};
+\node[ctllabel,text=orange!65!black] at (14,-6.65) {Retained bias};
+\node[anchor=west,align=left,font=\scriptsize,text width=42mm] at (19.7,-5.55)
+ {Matching signal names\\connect the two panels.\\[3pt]
+ $\delta_s$ controls the gate $\chi$ and the unwind term $r_s$.};
+\end{tikzpicture}
+\caption{NORMAL computed-torque controller with explicit feedback, feedforward,
+and discrete bias memory. All signals are evaluated at update $k$ unless indexed
+otherwise; $v_d=\dot q_d$, $a_d=\ddot q_d$, and $e_v=v_d-\dot q$.
+All inputs to the torque sum are additive. The lower panel separates slew-limiting and actuator-saturation residuals;
+matching signal names connect it to the torque path. The diagonal gate $\chi$ freezes error
+integration on slew-clipped joints; $r_s$ only unwinds an opposing bias toward
+zero (Section~\ref{sec:discrete-control}). The delay supplies $b[k]$ to the
+current torque while the update stores $b[k+1]$. Slew uses the preceding applied
+torque as its baseline. State-dependent model inputs are identified at the
+RNEA block; the green loop closes position/velocity feedback.}
+\label{fig:ctc-block}
+\end{figure}
+\end{landscape}
+
+For an exact reduced arm model, no saturation, fixed payload, stationary jaws,
+and no transition terms, Eq.~\eqref{eq:ctc} gives
+\begin{equation}
+ \bar M\bigl(\ddot e+K_v\dot e+K_pe\bigr)
+ =\tau_f-\widehat\tau_f-b-\tau_{\mathrm{point}}-\tau_{\mathrm{ext}}.
+ \label{eq:error-dynamics}
+\end{equation}
+This shows both why inverse-dynamics feedback decouples ideal acceleration tracking
+and why friction/payload mismatch, contacts, and actuator limits matter. The
+integral is a torque bias, outside the virtual acceleration. It is not an
+acceleration-domain PID term multiplied by the inertia matrix. With $b=0$ and
+perfect cancellation, the nominal scalar poles are those of
+$s^2+100s+3000$, giving $\omega_n=\sqrt{3000}\simeq54.77$~rad/s and
+$\zeta=100/(2\sqrt{3000})\simeq0.913$. These figures describe the ideal linearized
+tracking law, not measured bandwidth of the sampled saturated plant.
+
+\subsection{Torque integral and anti-windup}
+\label{sec:integral}
+The retained bias $b$ is updated for the next control cycle, after clipping the
+total requested torque. With no transition slew, the NORMAL update is
+\begin{equation}
+ b_i^+=\clip\left[b_i+\Delta t\left(k_{I,i}e_i+
+ k_{\mathrm{aw},i}(\tau_i-\tau_i^*)\right),-b_{\max,i},b_{\max,i}\right].
+ \label{eq:antiwindup}
+\end{equation}
+There is no position-error deadband for NORMAL integration. The gains, limits,
+and back-calculation gains are
+\begin{align}
+ k_I&=(5000,5000,3500,1750,750,400),\\
+ b_{\max}&=(12.5,12.5,8.5,4.25,1.75,0.9)\ \mathrm{Nm},\\
+ k_{\mathrm{aw}}&=(10,10,10,10,10,10)\ \mathrm{s}^{-1}.
+\end{align}
+The $k_I$ units are Nm/(rad\,s). A joint with $k_I=0$ has its bias forced to zero.
+Back-calculating total actuator clipping accounts for saturation caused by any
+combination of model torque, feedback, friction, or external feedforward.
+
+During ESTOP and COMPLIANCE\_STOPPING, error integration is frozen but saturation
+back-calculation remains active. SYSID clears the bias each update; compliance
+modes and moving impedance also clear it. On a NORMAL torque-slew transition,
+error integration is frozen on a slew-clipped joint. An additional unwind term
+is allowed only if the current bias opposes the slew correction, and is limited
+so that it cannot cross zero in one update. This prevents a transition ramp from
+creating a spurious integral bias.
+
+\paragraph{Local effect of integral action.}
+For the continuous-time, unsaturated, exact-model approximation at a fixed
+configuration, take $\bar M$ constant, remove disturbance/feedforward mismatch,
+and use $\dot b=K_Ie$. Differentiating Eq.~\eqref{eq:error-dynamics} gives
+\begin{equation}
+ e^{(3)}+100\ddot e+3000\dot e+\bar M^{-1}K_Ie=0.
+\end{equation}
+The matrix $\bar M^{-1}K_I$ is similar to the symmetric positive-definite matrix
+$\bar M^{-1/2}K_I\bar M^{-1/2}$. Each eigenvalue $\lambda_I>0$ therefore
+defines a scalar characteristic polynomial
+$s^3+100s^2+3000s+\lambda_I$. The Routh--Hurwitz condition is
+$0<\lambda_I<100\cdot3000=300{,}000$~s$^{-3}$.
+Since the configured armature gives $\bar M\succeq0.1I$ and
+$\max_i k_{I,i}=5000$, the frozen-model bound is
+$\lambda_I\leq50{,}000$~s$^{-3}$, within this condition.
+This explains the local compatibility of the configured integral and PD gains.
+It is not a global nonlinear or sampled-data stability proof: changing inertia,
+the one-cycle bias update, finite torque, anti-windup, and mode transitions are
+outside that simplified characteristic equation.
+
+\subsection{ESTOP and controlled cancellation}
+ESTOP is an active software braking and holding mode, not motor power removal.
+On entry, the tracker captures measured $(q,\dot q)$. For each joint it commands
+opposing constant acceleration
+\begin{equation}
+ a_{b,i}=-\sgn(v_{b,i})d_i,
+ \qquad d=(16,12,20,32,36,40)\ \mathrm{rad/s^2}.
+\end{equation}
+Position and velocity advance by exact constant-acceleration formulas until
+velocity reaches zero. If a step would cross zero, the code uses
+$t_0=|v_b|/d_i$ to integrate exactly to the stopping point, then sets reference
+velocity and acceleration to zero. These decelerations exceed ordinary planning
+acceleration caps and the tracker is not jerk limited.
+
+The same CTC structure tracks the braking reference with known armature and any
+retained torque bias. Friction and point-effort feedforward are disabled in ESTOP,
+so physical friction is not actively canceled during braking. Finite effort limits
+remain in force; therefore the reference stopping distance $v_0^2/(2d_i)$ is not
+a guaranteed measured stop distance under saturation or external loading. The
+brake tracker does not perform an online collision-avoiding replan.
+
+Ordinary rigid cancellation keeps ownership until the reference and measured
+motion have settled, then reports cancellation. Its internal braking reference
+can run while the original NORMAL/SYSID mode remains in effect; it should not be
+described as identical to a latched ESTOP. The rigid cancel path has a 1.5~s
+stopping timeout. A moving compliance exit uses COMPLIANCE\_STOPPING, restoring
+NORMAL only after reference speed is below $10^{-4}$~rad/s and measured speed
+is at most 0.015~rad/s, otherwise latching ESTOP on the 1.5~s timeout.
+
+The first activation enters NORMAL; reactivation enters ESTOP and requires
+\code{CMD_CLEAR_ESTOP}. Clear requires no active ownership and speed at most
+0.05~rad/s. Higher-level recovery imposes stricter observed settling. Ordinary
+\code{CMD_ENTER_NORMAL} is explicitly rejected from ESTOP, preventing a mode
+change from bypassing recovery.
+
+\subsection{SYSID control law}
+SYSID uses Eq.~\eqref{eq:virtual-acc} and only
+\begin{equation}
+ \tau^*_{\mathrm{SYSID}}=
+ [\operatorname{RNEA}(Q,\dot Q,[a^*;0;0])]_a+Aa^*.
+\end{equation}
+It retains feedback stabilization and known rotor inertia while disabling both
+friction feedforward and learned integral compensation. As a result, measured
+actuation and model momentum expose friction without a hidden learned holding
+torque. Tracking error in this mode is expected; the identification uses measured
+motion and applied effort rather than assuming perfect reference tracking.
+
+Entry requires NORMAL, no active trajectory, measured speed at most 0.03~rad/s,
+position checks, and no configured or residual filtered payload mass above
+$10^{-6}$~kg. The current measured pose is recaptured as the initial reference.
+SYSID endpoint tolerances are deliberately wider: 0.04~rad position and
+0.005~rad/s speed. NORMAL alignment retains its much tighter endpoint tolerance.
+
+
+\begin{landscape}
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+\node[ctlheading] at (0,3.8)
+ {ESTOP / COMPLIANCE\_STOPPING and SYSID};
+\node[ctlsection] at (0,3.1) {MODE-SELECTED RIGID FEEDBACK};
+\node[ctlblock,text width=30mm] (brake) at (1.7,1.35)
+ {Discrete brake\\tracker\\capture $(q,\dot q)$\\advance $(q_b,v_b,a_b)$};
+\node[ctlblock,text width=30mm] (sysid) at (1.7,-1.35)
+ {SYSID\\reference hold\\Fourier PVA\\$(q_d,v_d,a_d)$};
+\node[ctlblock,text width=16mm] (select) at (4.5,0)
+ {Mode\\selector\\PVA};
+\node[ctlsum] (err) at (6.4,0) {$\Sigma$};
+\node[ctlblock,text width=29mm] (pd) at (8.8,0)
+ {Virtual acceleration\\$a^*=a_d+K_pe+K_ve_v$};
+\node[ctlmodel,text width=43mm] (id) at (13.5,0)
+ {Measured-state RNEA\\$\tau_R=[\mathrm{RNEA}(Q,\dot Q,[a^*;0;0])]_a$\\[2pt]
+ Armature compensation\\$\tau_A=Aa^*$};
+\node[ctlplant,text width=43mm,minimum height=8mm] (model) at (13.5,2.2)
+ {Sampled $Q,\dot Q$\\filtered payload model};
+\node[ctlsum] (sum) at (17.4,0) {$\Sigma$};
+\node[ctllimit,text width=21mm] (clip) at (19.8,0)
+ {Effort saturation\\$\clip(\tau^*,\pm\tau_{\max})$};
+\node[ctlplant,text width=25mm] (plant) at (23,0)
+ {MuJoCo arm plant\\10 kHz; LuGre\\command hold};
+\draw[ctlsignal] (brake.east)-|(select.north);
+\draw[ctlsignal] (sysid.east)-|(select.south);
+\draw[ctlsignal] (select)--node[ctllabel,above=2pt]{$q_d,v_d$}(err);
+\node[font=\scriptsize] at (5.98,-.18) {$+$};
+\node[font=\scriptsize] at (6.14,-.43) {$-$};
+\node[ctltap] at (5.85,0) {};
+\draw[ctlsignal] (5.85,0)--(5.85,2.2)--(8.8,2.2)--node[ctllabel,right]{$a_d$}(pd.north);
+\draw[ctlsignal] (err)--node[ctllabel,above=2pt]{$e,e_v$}(pd);
+\draw[ctlsignal] (pd)--node[ctllabel,above=2pt]{$a^*$}(id);
+\draw[ctlfeedback] (model)--(id);
+\draw[ctlsignal] (id)--node[ctllabel,above=2pt]{$\tau_R+\tau_A$}(sum);
+\node[ctlport,text=orange!65!black] (bnow) at (17.4,-1.8) {$b[k]$};
+\draw[ctlaw] (bnow)--(sum.south);
+\draw[ctlsignal] (sum)--node[ctllabel,above=2pt]{$\tau^*$}(clip);
+\draw[ctlsignal] (clip)--node[ctllabel,above=2pt]{$\tau[k]$}(plant);
+\draw[ctlfeedback] (plant.south)--(23,-2.8)--(6.4,-2.8)--(err.south);
+\node[ctllabel,text=green!35!black] at (14,-2.8) {Measured $(q,\dot q)$ feedback};
+
+\draw[black!15] (0,-3.45)--(24.4,-3.45);
+\node[ctlsection] at (0,-3.85) {BRAKING BIAS MEMORY / SYSID RESET};
+\node[ctlmemory,text width=34mm] (residual) at (2.9,-5.25)
+ {Saturation residual\\$\delta_a=\tau-\tau^*$};
+\node[ctlmemory,text width=65mm] (bias) at (10.9,-5.25)
+ {Braking: bounded bias update\\
+ $b[k+1]=\clip(b[k]+h_kK_{\mathrm{aw}}\delta_a,\pm b_{\max})$\\[2pt]
+ SYSID: $b=0$ on every update};
+\node[ctlmemory,text width=12mm] (delay) at (16.7,-5.25) {$z^{-1}$};
+\node[ctlport,text=orange!65!black] (bout) at (19.2,-5.25) {$b[k]$};
+\draw[ctlaw] (residual)--node[ctllabel,above=2pt]{$\delta_a$}(bias);
+\draw[ctlaw] (bias)--node[ctllabel,above=2pt]{$b[k+1]$}(delay);
+\draw[ctlaw] (delay)--(bout);
+\draw[ctlaw] (18.1,-5.25)--(18.1,-6.5)--(10.9,-6.5)--(bias.south);
+\node[ctltap,orange!65!black] at (18.1,-5.25) {};
+\node[ctllabel,text=orange!65!black] at (14.5,-6.5) {Retained bias};
+\node[anchor=west,align=left,font=\scriptsize,text width=38mm] at (20.1,-5.35)
+ {Matching signal names\\connect the two panels.\\[3pt]
+ SYSID resets the memory output as well as its update.};
+\end{tikzpicture}
+\caption{Shared rigid feedback structure in the braking and identification modes.
+The selector represents mode dispatch, not a blend. Matching signal names
+connect the torque path and the lower memory panel. ESTOP and
+COMPLIANCE\_STOPPING use the discrete stopping tracker and retain a bounded
+holding bias with saturation back-calculation. SYSID selects its trajectory
+reference and forces the bias to zero, including the memory output. Neither
+law adds friction feedforward, point effort, or recovery bias; ordinary ESTOP
+braking has no transition slew ramp. A mode-entry event can initialize/reset
+memory before torque evaluation. Rigid cancellation retains its existing
+NORMAL/SYSID law, so cancellation is not represented by the ESTOP selector alone.}
+\label{fig:braking-sysid-block}
+\end{figure}
+\end{landscape}
+
+\subsection{Joint impedance and teaching}
+For a captured joint equilibrium $q_e$, joint impedance is
+\begin{equation}
+ \tau^*=g_a(Q)+k_q(q_e-q)-d_q\dot q+\tau_{\mathrm{wall}}.
+ \label{eq:jointimp}
+\end{equation}
+The settings are scalar stiffness/damping applied to all arm joints, filtered
+exponentially with a nominal 0.15~s time constant. This law compensates gravity
+but does not use CTC acceleration shaping or cancel measured-velocity friction.
+Physical friction helps the robot come to rest after release.
+
+TEACH has no restoring spring to a captured pose. Instead,
+\begin{align}
+ \tau^*&=g_a(Q)-D_{\mathrm{teach}}(Q)\dot q+\tau_{\mathrm{wall}},\\
+ D_{\mathrm{teach},i}&=\clip\left(\lambda_s\max(10^{-4},M_{ii}+\beta a_i),
+                     D_{i,\min},D_{i,\max}\right),\quad \beta=0.04.
+\end{align}
+Sensitivity 1 through 5 interpolates decay-rate values
+$(22,17.5,13.5,11.5,9.5)$~s$^{-1}$. Larger sensitivity means less damping.
+The lower damping limits are $(0.15,0.15,0.10,0.04,0.03,0.015)$ and upper limits
+$(15,15,10,4,3,1.5)$ in Nm\,s/rad. Only a small fraction of armature is used in
+this damping heuristic, even though full armature remains in the physical plant.
+It approximates comparable decay behavior across joints without claiming diagonal
+dynamic decoupling of the coupled manipulator.
+
+\paragraph{Soft joint-limit walls.}
+Let the nominal soft margin be $m_s=0.15$~rad, wall stiffness 80~Nm/rad, and
+one-sided damping 5~Nm\,s/rad. For captured/reference joint value $q_e$,
+\begin{equation}
+ l_i=\min(q_{i,\min}+m_s,q_{e,i}),\qquad
+ u_i=\max(q_{i,\max}-m_s,q_{e,i}).
+\end{equation}
+Below $l_i$, add $k_s(l_i-q_i)-d_s\min(0,\dot q_i)$; above $u_i$, add
+$-k_s(q_i-u_i)-d_s\max(0,\dot q_i)$. This avoids pushing away an equilibrium
+already within the nominal margin and damps outward motion only. The wall is a
+finite torque contribution, not an inviolable position constraint.
+
+
+\begin{landscape}
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+\node[ctlheading] at (0,4.2) {Joint impedance and TEACH};
+\node[ctlblock,text width=24mm] (ref) at (1.5,0) {Captured equilibrium\\$q_e$};
+\node[ctlsum] (err) at (4,0) {$\Sigma$};
+\node[ctlblock,text width=31mm] (spring) at (7,0)
+ {Joint spring\\$k_q[k](q_e-q[k])$\\TEACH: zero};
+\node[ctlsum] (sum) at (14.2,0) {$\Sigma$};
+\node[ctllimit,text width=21mm] (slew) at (16.6,0)
+ {Transition\\slew\\inactive: bypass};
+\node[ctllimit,text width=21mm] (clip) at (19.8,0)
+ {Effort saturation\\$\clip(\widetilde\tau,\pm\tau_{\max})$};
+\node[ctlplant,text width=25mm] (plant) at (23,0)
+ {MuJoCo arm plant\\10 kHz; LuGre\\command hold};
+\node[ctlblock,text width=40mm] (filter) at (7,2.7)
+ {Gain / sensitivity filter\\$\theta[k]=(1-\alpha_k)\theta[k-1]$\\${}+\alpha_k\theta_{\mathrm{target}}[k]$\\[2pt]
+ Outputs: $k_q[k],\ d_q[k],\ s[k]$};
+\node[ctlmodel,text width=39mm] (gravity) at (12.1,2.7)
+ {Gravity and soft-limit walls\\$g_a(Q)+\tau_{\mathrm{wall}}(q,\dot q,q_e)$};
+\node[ctlblock,text width=43mm] (damp) at (9.3,-2.7)
+ {Joint damping\\impedance: $D=d_q[k]I$\\TEACH: $D=D_{\mathrm{teach}}(Q,s[k])$};
+\node[ctlport] (dgain) at (9.3,-1.35) {$d_q[k]$ or $s[k]$};
+\node[ctlplant,text width=33mm] (state) at (17.5,-3.8)
+ {Sampled state / model\\$Q,\dot Q,M_{aa}$};
+\node[ctlplant,text width=36mm,minimum height=8mm] (gstate) at (18,2.7)
+ {Sampled $Q,\dot Q$\\and captured $q_e$};
+\node[ctlport] (settings) at (1.5,2.7) {Operator settings};
+\draw[ctlsignal] (ref)--(err);
+\node[font=\scriptsize] at (3.58,.27) {$+$};
+\node[font=\scriptsize] at (3.74,-.43) {$-$};
+\draw[ctlsignal] (err)--node[ctllabel,above=2pt]{$e_q$}(spring);
+\draw[ctlsignal] (spring)--node[pos=.95,above,font=\scriptsize]{$+$}(sum);
+\draw[ctlsignal] (settings)--(filter);
+\draw[ctlsignal] (filter)--node[ctllabel,right]{$k_q[k]$}(spring);
+\draw[ctlsignal] (dgain)--(damp);
+\draw[ctlfeedback] (gstate)--(gravity);
+\draw[ctlsignal] (gravity.south)--(12.1,1.25)--(14.2,1.25)--node[pos=.85,right,font=\scriptsize]{$+$}(sum.north);
+\draw[ctlsignal] (damp.east)--(14.2,-2.7)--node[ctllabel,right]{$D\dot q$}(sum.south);
+\node[font=\scriptsize] at (13.94,-.43) {$-$};
+\draw[ctlsignal] (sum)--node[ctllabel,above=2pt]{$\tau^*$}(slew);
+\draw[ctlsignal] (slew)--node[ctllabel,above=2pt]{$\widetilde\tau$}(clip);
+\draw[ctlsignal] (clip)--node[ctllabel,above=2pt]{$\tau[k]$}(plant);
+\draw[ctlfeedback] (plant.south)--(23,-5.3)--(4,-5.3)--(err.south);
+\draw[ctlfeedback] (9.3,-5.3)--node[ctllabel,left]{$\dot q[k]$}(damp.south);
+\draw[ctlfeedback] (17.5,-5.3)--(state.south);
+\foreach \x in {9.3,17.5} \node[ctltap,green!35!black] at (\x,-5.3) {};
+\coordinate (dstatein) at (10.5,-3.8);
+\draw[ctlfeedback] (state.west)--(dstatein)--(damp.south -| dstatein);
+\node[ctllabel,text=green!35!black] at (13.5,-3.8) {$Q,M_{aa}$};
+\node[ctllabel,text=green!35!black] at (13.4,-5.3) {Measured $(q,\dot q)$ feedback};
+\node[anchor=west,font=\scriptsize,text=black!60] at (0,-6.15)
+ {Matching gain labels refer to the filter outputs; repeated state inputs use the same coherent sample.};
+\end{tikzpicture}
+\caption{Joint impedance and teaching as torque feedback controllers. The spring
+branch is disabled in TEACH; its damping block uses the clamped inertia-scaled
+law, with filtered sensitivity. Gravity and one-sided joint-limit walls are
+additive feedforward/state-dependent torques. The newly filtered settings are
+used in the same update, with $\alpha_k=1-e^{-h_k/0.15}$ for the configured
+interactive filter. Output slew is active only during a transition and uses
+the preceding applied command; total effort is always bounded. No torque
+integral or friction-compensation branch is active. Repeated named state
+inputs denote the same coherent sample.}
+\label{fig:joint-compliance-block}
+\end{figure}
+\end{landscape}
+
+\subsection{Cartesian impedance: geometry, inertia, and damping}
+\label{sec:cartimp}
+For fixed desired pose $(R_e,p_e)$, define
+\begin{equation}
+ e_p=p_e-p,\qquad E=R_eR\T,\qquad e_R=\log(E)^\vee.
+\end{equation}
+The rotational spring uses the negative world-frame gradient of
+$U_R=\tfrac12e_R\T K_Re_R$:
+\begin{equation}
+ m_s=J_{\log3}(E)\T K_Re_R.
+ \label{eq:rotation-spring}
+\end{equation}
+The implementation uses Pinocchio's right-perturbation logarithm Jacobian. For
+anisotropic rotational stiffness the $J_{\log3}\T$ factor is important; simply
+using $K_Re_R$ does not generally give the same potential gradient. The log chart
+also has the usual limitations near a relative rotation of $\pi$.
+
+With measured $V=J_{8}\dot Q$ and arm columns $J_a$, the task wrench and joint
+torque are
+\begin{align}
+ w_{\mathrm{imp}}&=\begin{bmatrix}K_te_p-D_tv\\m_s-D_R\omega\end{bmatrix},\\
+ \tau^*&=g_a+J_a\T(w_{\mathrm{imp}}+w_{\mathrm{ff}})
+                +\tau_N+\tau_{\mathrm{wall}}.
+ \label{eq:cartimp}
+\end{align}
+Interactive scalar settings initialize equal gains on the three axes. A preceding
+impedance trajectory can leave independently specified per-axis gains and a held
+wrench. Wrench coordinates are world aligned at the TCP; this is feedforward
+wrench command, not closed-loop force regulation from a force sensor.
+
+\paragraph{Regularized effective inertia.}
+For $\bar M=M_{aa}+A$, compute
+\begin{equation}
+ \Lambda_\lambda=(J_a\bar M^{-1}J_a\T+\Sigma)^{-1},\qquad
+ \Sigma=\diag((\ell\lambda)^2I_3,\lambda^2I_3),
+\end{equation}
+with $\ell=0.25$~m, $\lambda=0.04$. Only the diagonal is used for damping tuning.
+Translation entries are clamped to 0.30--15~kg and rotation entries to
+0.005--0.60~kg\,m$^2$. Failed factorizations use bounded fallback estimates.
+Each axis has
+\begin{equation}
+ D_k=\max(D_{k,\min},2\zeta_k\sqrt{K_k\Lambda_{\lambda,kk}}).
+ \label{eq:damping-ratio}
+\end{equation}
+The configured translation/rotation damping fields are damping ratios $\zeta$,
+not direct viscous coefficients. Floors are 2~N\,s/m and 0.15~Nm\,s/rad.
+The diagonal-inertia rule is a tuning heuristic; off-diagonal dynamics remain,
+so it is not exact operational-space modal decoupling.
+
+\paragraph{Regularized joint damping and its energy sign.}
+The code calls the following a nullspace damping torque:
+\begin{equation}
+ \tau_N=-d_0\bar M(\bar M+J_a\T\Sigma^{-1}J_a)^{-1}\bar M\dot q.
+ \label{eq:null-damping}
+\end{equation}
+This Woodbury form avoids subtracting nearly equal matrices in
+$\bar M-J_a\T\Lambda_\lambda J_a$. For positive-definite $\bar M,\Sigma$ and
+$d_0\geq0$, its power is
+\begin{equation}
+ \dot q\T\tau_N=-d_0(\bar M\dot q)\T
+ (\bar M+J_a\T\Sigma^{-1}J_a)^{-1}(\bar M\dot q)\leq0.
+\end{equation}
+It is dissipative. Because the robot is six-axis and the task is six-dimensional,
+a nonsingular Jacobian has no exact kinematic redundancy. With regularization
+this term is not an exact nullspace projector and can damp task motion too.
+The command interface rejects nonzero nullspace stiffness; no independent
+nullspace posture spring is implemented.
+
+\paragraph{What passivity reasoning does and does not establish.}
+Under exact gravity compensation, constant gains/equilibrium, no feedforward
+wrench, no saturation/slew, and an appropriate dissipative physical-friction
+model, joint or Cartesian spring energy plus robot kinetic energy gives the
+usual energy balance: external power minus damping losses. Eq.~\eqref{eq:null-damping}
+establishes the damping term's sign directly. This is a conditional continuous-time
+argument, not a proof that the entire switched, filtered, sampled controller is
+passive. Changing stiffness adds terms such as
+$\tfrac12e\T\dot Ke$, moving equilibria perform work, and nonzero wrench
+feedforward supplies energy. No energy tank or passivity observer/controller is
+implemented to enforce a global energy budget across these operations.
+
+\subsection{Moving Cartesian impedance trajectories}
+\label{sec:movingimp}
+The desired task pose and twist are evaluated from planned joint references:
+\begin{equation}
+ T_d=\operatorname{FK}(q_d),\qquad V_d=J(q_d)\dot q_d.
+\end{equation}
+The reference model uses current jaw positions and zero reference jaw velocities.
+Measured pose and twist use the current full robot state. Define
+$e_p=p_d-p$, $e_R=\log(R_dR\T)^\vee$, and $e_V=V_d-V$.
+With filtered per-axis gains and wrench, the pre-limit torque is
+\begin{align}
+ \tau^*={}&g_a+\gamma\left[(M_{aa}+A)\ddot q_d+C_{aa}(Q,\dot Q)\dot q_d\right]
+ +J_a\T\left(\begin{bmatrix}K_te_p+D_te_v\\
+ J_{\log3}(R_dR\T)\T K_Re_R+D_Re_\omega\end{bmatrix}+w_{\mathrm{ff}}\right)
+ \nonumber\\
+ &-d_0\bar M(\bar M+J_a\T\Sigma^{-1}J_a)^{-1}\bar M(\dot q-\dot q_d)
+ +\widehat\tau_{f,\mathrm{gated}}+\tau_{\mathrm{wall}}.
+ \label{eq:moving-imp}
+\end{align}
+The current configuration and measured velocity determine $M,C,g$; the Coriolis
+term multiplies reference velocity. This is the implemented powered tracking
+feedforward, not a separate reference-state RNEA call and not full operational-space
+inverse dynamics. The default $\gamma=1$. No torque integral is used.
+
+The gain/wrench filter has
+$\tau_f=\min(0.10,\max(0.02,T_{\mathrm{transition}}/2))$~s and coefficient
+$1-e^{-\Delta t/\tau_f}$. The code caches reference FK/Jacobian results while
+reference PVA inputs relevant to that cache remain unchanged.
+
+\paragraph{Contact-aware friction feedforward.}
+For a nonzero desired velocity, define
+\begin{align}
+ v_{\parallel,i}&=\sgn(\dot q_{d,i})\dot q_i,\\
+ v_{\mathrm{eff},i}&=\clip(v_{\parallel,i},0,|\dot q_{d,i}|),\qquad
+ \bar v_i=\sgn(\dot q_{d,i})v_{\mathrm{eff},i},\\
+ r_i&=\clip((v_{\mathrm{eff},i}-v_q)/v_q,0,1),\qquad H_i=r_i^2(3-2r_i),\\
+ \widehat\tau_{f,i}&=0.90F_{v,i}\bar v_i+
+                 0.80F_{c,i}H_i\tanh(\bar v_i/v_t),
+\end{align}
+where $v_q=0.008$~rad/s and $v_t=0.025$~rad/s. If the reference is stationary,
+or measured motion is stalled/opposed, feedforward vanishes. Coulomb compensation
+ramps in only above the quiet speed. This limits the tendency of friction
+compensation to push harder into an obstruction; it is not an estimate of contact
+force or a formal contact-stability guarantee.
+
+\paragraph{Completion semantics.}
+The endpoint must physically settle, not merely reach the last array element.
+The default stationary threshold is 0.015~rad/s for 0.3~s within a 5~s endpoint
+allowance. Nominal pose envelopes are 0.05~m and 0.25~rad, under hard deviation
+caps of 0.12~m, 0.60~rad, and 0.80~rad per joint. For transition back to NORMAL,
+soft or biased task axes receive stiffness-dependent equilibrium tolerances
+roughly proportional to $(|w_{\mathrm{ff}}|+w_{\mathrm{stiction}})/K$, capped by
+the hard deviation envelope. Near-zero-stiffness force axes rely on deviation
+and speed checks instead of an impossible zero-position-error requirement.
+The stiction allowance is estimated from nominal friction, a regularized
+Jacobian inverse, and a single-joint breakaway lower bound.
+
+The endpoint can either retain the final Cartesian equilibrium, filtered gains,
+and wrench in CARTESIAN\_IMPEDANCE, or return to NORMAL with the actual resting
+pose recaptured. Consequently a successful compliant block does not promise the
+same microscopic endpoint error as rigid CTC.
+
+\begin{landscape}
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+\node[ctlheading] at (0,4.6)
+ {Cartesian impedance \enspace / \enspace fixed or moving equilibrium};
+\node[ctlblock,text width=24mm] (ref) at (1.4,0)
+ {Task reference\\static: $T_e$, $V_d=0$\\moving:\\FK / $J_dv_d$};
+\node[ctlblock,text width=27mm] (error) at (4.9,0)
+ {Geometric error\\$e_p=p_d-p$\\$E=R_dR^{\mathsf T}$\\$e_R=\log(E)^\vee$};
+\node[ctlblock,text width=33mm] (spring) at (8.9,0)
+ {Task spring\\$w_s=\begin{bmatrix}K_te_p\\J_{\log3}(E)^{\mathsf T}K_Re_R\end{bmatrix}$};
+\node[ctlsum] (wsum) at (11.8,0) {$\Sigma$};
+\node[ctlmodel,text width=10mm] (jt) at (13.3,0) {$J_a^{\mathsf T}$};
+\node[ctlsum] (sum) at (14.8,0) {$\Sigma$};
+\node[ctllimit,text width=18mm] (slew) at (16.8,0)
+ {Transition\\torque slew};
+\node[ctllimit,text width=17mm] (clip) at (19.5,0)
+ {Effort\\saturation};
+\node[ctlplant,text width=25mm] (plant) at (22.8,0)
+ {MuJoCo arm plant\\10 kHz; LuGre\\command hold};
+\node[ctlsum] (ev) at (4.9,-2.65) {$\Sigma$};
+\node[ctlblock,text width=33mm] (damp) at (8.9,-2.65)
+ {Task damping\\$D[k](V_d[k]-V[k])$};
+\node[ctlport] (dgain) at (8.9,-1.45) {$D[k]$};
+\node[ctlblock,text width=46mm] (gains) at (8.9,2.7)
+ {Gain / wrench filter\\effective inertia\\
+ $D_i=\max\!\left(D_{i,\min},2\zeta_i\sqrt{K_i\Lambda_{\lambda,ii}}\right)$\\[2pt]
+ Outputs: $K_t,K_R,D[k],w_{\mathrm{ff}}$};
+\node[ctlmodel,text width=55mm] (dyn) at (17.9,2.7)
+ {Moving mode only: feedforward\\
+ $\gamma(\bar M a_d+C_{aa}v_d)+\widehat\tau_{f,\mathrm{gated}}$\\
+ measured $Q,\dot Q$; reference $v_d,a_d$};
+\node[ctlmodel,text width=49mm] (base) at (18.5,-2.65)
+ {Gravity, regularized damping,\\soft-limit walls\\
+ $g_a-N(\dot q-v_d)+\tau_{\mathrm{wall}}$\\
+ static: $v_d=0$; moving: planned $v_d$};
+\node[ctlplant,text width=29mm] (sense) at (4.9,-4.9)
+ {Measured kinematics\\$T=\mathrm{FK}(Q)$\\$V=J_8\dot Q$};
+\node[ctlplant,text width=32mm,minimum height=8mm] (setting) at (2.3,2.7)
+ {Settings /\\trajectory sample\\sampled $J_a,\bar M$};
+\draw[ctlsignal] (ref)--node[ctllabel,above=2pt]{$T_d$}(error);
+\draw[ctlsignal] (error)--(spring);
+\draw[ctlsignal] (spring)--node[pos=.8,above,font=\scriptsize]{$+$}(wsum);
+\draw[ctlsignal] (ref.south)--(1.4,-2.65)--(ev.west);
+\node[ctllabel] at (2.1,-2.38) {$V_d$};
+\node[font=\scriptsize] at (4.48,-2.38) {$+$};
+\node[font=\scriptsize] at (4.64,-3.08) {$-$};
+\draw[ctlsignal] (ev)--node[ctllabel,above=2pt]{$e_V$}(damp);
+\draw[ctlsignal] (damp.east)--(11.8,-2.65)--node[pos=.85,right,font=\scriptsize]{$+$}(wsum.south);
+\draw[ctlfeedback] (setting)--(gains);
+\draw[ctlsignal] (gains)--node[ctllabel,right]{$K_t,K_R$}(spring);
+\draw[ctlsignal] (gains.east)--(11.8,2.7)--node[ctllabel,right]{$w_{\mathrm{ff}}$}(wsum.north);
+\node[font=\scriptsize] at (12.06,.43) {$+$};
+\draw[ctlsignal] (dgain)--(damp);
+\draw[ctlsignal] (wsum)--node[ctllabel,above=2pt]{$w$}(jt);
+\draw[ctlsignal] (jt)--node[pos=.85,above,font=\scriptsize]{$+$}(sum);
+\draw[ctlsignal] (dyn.south)--(17.9,1.3)--(14.8,1.3)--node[pos=.85,right,font=\scriptsize]{$+$}(sum.north);
+\draw[ctlsignal] (base.west)--(14.8,-2.65)--node[pos=.85,right,font=\scriptsize]{$+$}(sum.south);
+\draw[ctlsignal] (sum)--node[ctllabel,above=2pt]{$\tau^*$}(slew);
+\draw[ctlsignal] (slew)--node[ctllabel,above=2pt]{$\widetilde\tau$}(clip);
+\draw[ctlsignal] (clip)--node[ctllabel,above=2pt]{$\tau[k]$}(plant);
+\draw[ctlfeedback] (plant.south)--(22.8,-6.4)--(4.9,-6.4)--(sense.south);
+\node[ctllabel,text=green!35!black] at (12.6,-6.4) {Coherent sampled $Q[k],\dot Q[k]$; payload-adjusted model};
+\draw[ctlfeedback] (sense.north)--node[ctllabel,right]{$V$}(ev.south);
+\draw[ctlfeedback] (sense.west)--(2.9,-4.9)--(2.9,-2.82) arc[start angle=-90,end angle=90,radius=1.7mm]--(2.9,-1.35)--(4.9,-1.35)--node[ctllabel,right]{$T$}(error.south);
+\draw[ctlfeedback] (sense.east)--(13.3,-4.9)--node[ctllabel,right]{$J_a$}(jt.south);
+\draw[ctlfeedback] (18.5,-6.4)--(base.south);
+\node[ctltap,green!35!black] at (18.5,-6.4) {};
+\node[anchor=west,font=\scriptsize,text=black!60] at (0,-7.2)
+ {The $D[k]$ input uses the gain-filter output above; all model inputs use the same coherent state sample.};
+\end{tikzpicture}
+\caption{Cartesian impedance with explicit task-error feedback, wrench summation,
+Jacobian-transpose torque mapping, and physical plant. The geometric error
+block replaces ordinary subtraction for orientation. The moving mode enables
+the top feedforward branch, uses $v_d$ in regularized damping, and obtains
+$T_d,V_d$ from reference PVA. The fixed mode holds $T_d$ and sets both desired
+velocities to zero. Friction gating uses measured and desired joint velocities;
+$M,C,g,J$ use the measured state. The filtered wrench is feedforward, not
+force-sensor feedback. Gains are updated before torque evaluation; the detailed
+filter recurrence and $N$ are given in Section~\ref{sec:discrete-control}.
+Slew uses the preceding applied torque only during active transitions.}
+\label{fig:compliance-block}
+\end{figure}
+\end{landscape}
+
+\subsection{Bumpless changes and transition torque limits}
+Compliance entry or recapture captures the current pose and starts a torque-slew
+window. Interactive compliance uses nominal 120~Nm/s slew; moving impedance uses
+150~Nm/s. Limiting is transition-specific, not a permanent filter over every
+tracking torque. After the nominal window, catch-up can increase toward four times
+the nominal rate; convergence and a maximum window bound terminate the limiter.
+The actual final output is always subject to magnitude limits.
+
+The dedicated handover to NORMAL recaptures measured position with zero reference
+velocity/acceleration. It computes the baseline holding CTC torque, then chooses
+bounded integral bias to match the preceding applied effort. Excess bias decays as
+\begin{equation}
+ b_{\mathrm{rec}}(t)=\tfrac12[1+\cos(\pi t/T_r)]b_{\mathrm{excess}},
+ \qquad 0\leq t\leq T_r,
+\end{equation}
+with duration bounded to 0.20--0.50~s. Measured-velocity PD damping remains active.
+The moving-impedance endpoint transition has its own recapture/slew path, so not
+every transition uses this same bias-matching helper. Rigid execution clears
+residual entry slew and recovery bias when starting its verified trajectory.
+
+\subsection{Trajectory admission, playback, and physical completion}
+\label{sec:admission}
+Rigid actions require the exact six-joint name ordering, a zero header timestamp,
+a first sample at zero, finite six-component position/velocity/acceleration arrays,
+and monotonically increasing 1~ms spacing within $10^{-6}$~s. Optional effort
+arrays must be empty or six-component and bounded. Final velocity, acceleration,
+and optional effort must be zero within $10^{-8}$. Unsupported multi-DOF data
+and malformed tolerances are rejected. A client cannot loosen configured rigid
+path/goal position and velocity tolerances through the action request.
+
+In addition to per-sample bounds, adjacent PVA must be consistent. For example,
+\begin{align}
+ |q_{k+1}-q_k|&\leq V_{\max}h+10^{-4},\\
+ |q_{k+1}-q_k-\tfrac12(v_k+v_{k+1})h|
+   &\leq\tfrac12A_{\max}h^2+10^{-4},\\
+ |v_{k+1}-v_k|&\leq A_{\max}h+10^{-3}.
+\end{align}
+These admission checks detect inconsistent arrays, but they are not an additional
+full joint-jerk or collision audit. Planning and controller validation have
+different responsibilities.
+
+Playback is zero-order hold (ZOH) of the latest due PVA sample, not interpolation
+inside the controller. The ordinary next-sample path is constant-time; a delayed
+cycle can index directly into a validated uniform grid or use binary search.
+The controller reports the actual first-cycle start timestamp and action UUID.
+Elapsed-time playback can skip samples under scheduling delay, which is why
+reference sampling alone does not guarantee physical tracking.
+
+Rigid path errors are checked throughout execution, including endpoint holding:
+nominal limits are 0.1~rad position and 0.5~rad/s velocity error. NORMAL success
+requires each joint within 0.00015~rad and speed within 0.02~rad/s continuously
+for 1~s. The default endpoint deadline allowance is 5~s. A scheduling gap above
+0.1~s is not counted as continuously observed settling. Any joint clipped for
+1~s continuously causes a saturation failure. Success is published only after
+that cycle's state checks and hardware command writes have passed.
+
+\subsection{Discrete implementation: ordered per-cycle recurrences}
+\label{sec:discrete-control}
+The preceding continuous-time notation explains each law. The equations below
+describe how it is evaluated in the implementation, including state updates and
+sample holds. Let $k$ count controller updates and let
+$h_k$ equal \code{period.seconds()}, the supplied control period. Nominally
+$h_k=1$~ms, but the filters, brake tracker, integrator, and timers use the actual
+positive $h_k$. The update returns without computing a new command if $h_k\leq0$.
+There is no fixed-step finite-difference approximation of the robot's acceleration
+inside the CTC law: acceleration shaping and inverse dynamics are algebraic
+evaluations at each sampled state.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\footnotesize,
+ block/.style={ctlblock,text width=42mm,minimum height=18mm},
+ arr/.style={ctlsignal}]
+\node[block,ctlplant,text width=42mm,minimum height=18mm] (read)
+ {\textbf{1. Read state}\\One coherent snapshot;\\update payload inertia};
+\node[block,right=7mm of read] (command)
+ {\textbf{2. Prepare references}\\Process commands; advance\\references; check guards};
+\node[block,right=7mm of command] (law)
+ {\textbf{3. Evaluate selected law}\\Use current filtered gains};
+\node[block,ctllimit,text width=42mm,minimum height=18mm,below=10mm of law] (limit)
+ {\textbf{4. Bound torque}\\Apply transition slew;\\clip total effort};
+\node[block,ctlmemory,text width=42mm,minimum height=18mm,left=7mm of limit] (bias)
+ {\textbf{5. Update retained bias}\\Store bias for the next cycle};
+\node[block,ctlplant,text width=42mm,minimum height=18mm,left=7mm of bias] (write)
+ {\textbf{6. Write and report}\\Write effort; verify results;\\publish reference/status};
+\draw[arr] (read)--(command);
+\draw[arr] (command)--(law);
+\draw[arr] (law)--(limit);
+\draw[arr] (limit)--(bias);
+\draw[arr] (bias)--(write);
+\end{tikzpicture}
+\caption{Successful controller-cycle ordering. Fault branches can interrupt
+this sequence. The bias update occurs after the current torque is determined;
+completion is checked after command writes. This order matters when reproducing
+the controller numerically.}
+\label{fig:cycle-order}
+\end{figure}
+
+\subsubsection{Reference selection and state indexing}
+Write $Q[k],\dot Q[k]$ for the coherent hardware snapshot and
+$(q_d^j,v_d^j,a_d^j)$ for trajectory sample $j$, stamped at $t_j$.
+On the first started cycle $t_{\mathrm{exec}}[k]=0$; on later cycles,
+$t_{\mathrm{exec}}[k]=t_{\mathrm{exec}}[k-1]+h_k$. The normal due-sample rule is
+\begin{equation}
+ j_k=\max\{j:t_j\leq t_{\mathrm{exec}}[k]\},\qquad
+ (q_d[k],v_d[k],a_d[k])=(q_d^{j_k},v_d^{j_k},a_d^{j_k}),
+\end{equation}
+with endpoint clamping and floating-point timing tolerance in the index helper.
+These three arrays are held together. In particular, $v_d[k]$ is the stored
+velocity sample, not $(q_d[k]-q_d[k-1])/h_k$. Likewise measured velocity is read
+from the state interfaces; the derivative feedback uses
+$e_v[k]=v_d[k]-\dot q[k]$, not a numerical derivative of $e[k]$.
+
+Payload smoothing runs before ordinary command processing. Its mass and first
+moment updates use the exponential recurrence in Section~\ref{sec:payload}; a
+new payload target processed afterward enters that filter on the following
+update. A trajectory's start is held while payload smoothing is active.
+Any mode handover, payload gravity-bias correction, or explicit bias reset is
+applied before evaluating the selected torque law. Below, $b[k]$ means the
+retained bias after those early-cycle adjustments. The notation $b[k+1]$ denotes
+the value stored at the end of this cycle, before any next-cycle event adjustment.
+
+\subsubsection{NORMAL, SYSID, and ESTOP torque evaluation}
+For the selected rigid or braking reference, evaluate
+\begin{align}
+ e[k]&=q_d[k]-q[k],&e_v[k]&=v_d[k]-\dot q[k],\\
+ a^*[k]&=a_d[k]+K_pe[k]+K_ve_v[k],\\
+ \tau_{\mathrm{ID}}[k]&=
+ [\operatorname{RNEA}(Q[k],\dot Q[k],[a^*[k];0;0])]_a+Aa^*[k].
+\end{align}
+RNEA uses the payload-adjusted model of this cycle. The unslewed, unclipped
+requested torques are
+\begin{align}
+ \tau^*_{\mathrm{NORMAL}}[k]&=\tau_{\mathrm{ID}}[k]
+       +F_vv_d[k]+F_c\tanh(300v_d[k])\nonumber\\
+       &\quad+b[k]+\tau_{\mathrm{point}}[k]+b_{\mathrm{rec}}[k],\\
+ \tau^*_{\mathrm{SYSID}}[k]&=\tau_{\mathrm{ID}}[k],\\
+ \tau^*_{\mathrm{ESTOP/STOPPING}}[k]&=\tau_{\mathrm{ID}}[k]+b[k].
+\end{align}
+Products in the friction terms are componentwise. Point effort is nonzero only
+for eligible active rigid playback, and is disabled during rigid cancellation.
+The recovery term is evaluated at the stored recovery elapsed time before that
+timer is advanced by $h_k$. SYSID clears the retained bias on every update.
+
+\subsubsection{Discrete braking reference and compliance stopping}
+Let $q_b^-,v_b^-$ be the tracker values entering this update. For one joint with
+$|v_b^-|>10^{-4}$~rad/s, set
+$a_b=-\sgn(v_b^-)d$ and $t_0=|v_b^-|/d$. The tracker returns
+\begin{equation}
+ (q_b[k],v_b[k],a_d[k])=
+ \begin{cases}
+ (q_b^-+v_b^-h_k+\tfrac12a_bh_k^2,\ v_b^-+a_bh_k,\ a_b),&h_k<t_0,\\
+ (q_b^-+v_b^-t_0+\tfrac12a_bt_0^2,\ 0,\ 0),&h_k\geq t_0.
+ \end{cases}
+\end{equation}
+For $|v_b^-|\leq10^{-4}$, the code retains $q_b^-$ and sets velocity and
+acceleration to zero. The \emph{advanced} tracker state becomes the reference
+used by CTC in this same update. On the zero-crossing cycle, commanded reference
+acceleration is already zero, although the position increment used the partial
+braking interval $t_0$. This is an exact implementation detail that would be
+lost by simply sampling an ideal continuous braking acceleration.
+
+Rigid cancellation advances the same tracker in the trajectory-reference path,
+then writes the resulting PVA into the reference interfaces while retaining the
+original NORMAL/SYSID law. COMPLIANCE\_STOPPING uses the rigid braking law above.
+Its completion guard is checked before that cycle's tracker advancement, using
+the stored tracker speed and current measured speed. Once both rest conditions
+hold, the controller recaptures the measured pose and enters NORMAL.
+
+\subsubsection{Discrete gain filtering and compliance laws}
+For a filtered scalar or vector setting $\theta$, the general recurrence is
+\begin{equation}
+ \alpha_k=1-e^{-h_k/T_f},\qquad
+ \theta[k]=\theta[k-1]+\alpha_k(\theta_{\mathrm{target}}[k]-\theta[k-1]).
+ \label{eq:discrete-filter}
+\end{equation}
+The newly computed $\theta[k]$ is used immediately. Interactive compliance uses
+its configured $T_f=0.15$~s. Moving impedance uses
+$T_f=\min(0.10,\max(0.02,T_{\mathrm{transition}}/2))$~s by default, for stiffness,
+damping ratios, regularized damping strength, and wrench. On entry to moving
+impedance, the filter state is initialized directly from the first trajectory
+sample; the recurrence applies to later changes rather than ramping the initial
+sample from zero.
+
+The two joint-space laws are evaluated as
+\begin{align}
+ \tau_{\mathrm{joint}}^*[k]
+ &=g_a(Q[k])+k_q[k](q_e-q[k])-d_q[k]\dot q[k]+\tau_{\mathrm{wall}}[k],\\
+ \tau_{\mathrm{teach}}^*[k]
+ &=g_a(Q[k])-D_{\mathrm{teach}}(Q[k],s[k])\dot q[k]+\tau_{\mathrm{wall}}[k].
+\end{align}
+Here $s[k]$ is filtered teaching sensitivity, and $D_{\mathrm{teach}}$ is the
+clamped inertia-scaled diagonal law already derived above. Both laws set the
+torque integral to zero. The wall terms are evaluated from the current measured
+position/velocity and the captured equilibrium, with one-sided damping.
+
+For Cartesian modes, obtain $T[k]$ and $J_8[k]$ from current-state kinematics,
+$V[k]=J_8[k]\dot Q[k]$, and compute filtered diagonal $K_t[k],K_R[k],\zeta[k]$.
+After recomputing the bounded effective inertia estimate, set
+\begin{equation}
+ D_i[k]=\max\bigl(D_{i,\min},\,
+       2\zeta_i[k]\sqrt{K_i[k]\Lambda_{\lambda,ii}[k]}\bigr).
+\end{equation}
+With $E[k]=R_d[k]R[k]\T$, form the wrench
+\begin{equation}
+ w[k]=\begin{bmatrix}
+ K_t[k](p_d[k]-p[k])\\
+ J_{\log3}(E[k])\T K_R[k]\log(E[k])^\vee
+ \end{bmatrix}
+ +D[k](V_d[k]-V[k])+w_{\mathrm{ff}}[k].
+\end{equation}
+Define the symmetric regularized damping matrix
+\begin{equation}
+ N[k]=d_0[k]\bar M[k]
+ (\bar M[k]+J_a[k]\T\Sigma^{-1}J_a[k])^{-1}\bar M[k].
+\end{equation}
+Then the static Cartesian torque and its moving extension are
+\begin{align}
+ \tau_{\mathrm{cart}}^*[k]&=g_a[k]+J_a[k]\T w[k]-N[k]\dot q[k]
+                                      +\tau_{\mathrm{wall}}[k],\\
+ \tau_{\mathrm{moving}}^*[k]&=g_a[k]+J_a[k]\T w[k]
+                    -N[k](\dot q[k]-v_d[k])+\tau_{\mathrm{wall}}[k]\nonumber\\
+ &\quad+\gamma\bigl(\bar M[k]a_d[k]+C_{aa}[k]v_d[k]\bigr)
+           +\widehat\tau_{f,\mathrm{gated}}[k].
+\end{align}
+Static mode uses captured $T_d$ and $V_d=0$. Moving mode obtains $T_d,V_d$ from
+the held reference PVA, evaluates friction gating from current measured and
+desired joint velocities, and uses reference joints to position its soft walls.
+Both modes clear $b$. Consequently these are sampled algebraic torque laws with
+filtered parameters; no discretized desired Cartesian acceleration is integrated
+to invent a new equilibrium inside the controller.
+
+\subsubsection{Slew, actuator clipping, and the next-cycle bias}
+Let $\tau[k-1]$ be the preceding successfully written command. During an active
+transition, advance its timer to $t_s[k]=t_s[k-1]+h_k$ and define
+\begin{equation}
+ r_{\mathrm{eff}}[k]=r_0\left(1+
+ \min\left(3,\frac{\max(0,t_s[k]-T_s)}{\max(0.05,T_s)}\right)\right).
+\end{equation}
+Per joint, the two output limiters are applied in this order:
+\begin{align}
+ \widetilde\tau_i[k]&=\clip\bigl(\tau_i^*[k],\,
+ \tau_i[k-1]-r_{\mathrm{eff}}[k]h_k,\,
+ \tau_i[k-1]+r_{\mathrm{eff}}[k]h_k\bigr),\\
+ \tau_i[k]&=\clip(\widetilde\tau_i[k],-\tau_{i,\max},\tau_{i,\max}).
+\end{align}
+Outside a transition, $\widetilde\tau=\tau^*$. After successful writes, the
+slew baseline is overwritten with the magnitude-clipped command. Convergence
+for five cycles or the maximum transition window terminates the slew limiter;
+ESTOP braking itself does not pass through an ordinary mode-entry slew ramp.
+
+For NORMAL, ESTOP, and COMPLIANCE\_STOPPING joints with $k_{I,i}>0$, define
+$\delta_{s,i}=\widetilde\tau_i-\tau_i^*$ when NORMAL transition slew is active
+(zero otherwise), and $\delta_{a,i}=\tau_i-\widetilde\tau_i$.
+Let $\chi_i=1$ only in NORMAL when $|\delta_{s,i}|\leq10^{-12}$, and zero otherwise.
+The extra slew-unwind rate is
+\begin{equation}
+ r_{s,i}=\begin{cases}
+ -\sgn(b_i[k])\min(k_{\mathrm{aw},i}|\delta_{s,i}|,|b_i[k]|/h_k),
+ &|\delta_{s,i}|>10^{-12},\ b_i[k]\delta_{s,i}<0,\\
+ 0,&\text{otherwise}.
+ \end{cases}
+\end{equation}
+The complete explicit bias update is
+\begin{equation}
+ b_i[k+1]=\clip\!\left(b_i[k]+h_k\left[
+ \chi_i k_{I,i}e_i[k]+k_{\mathrm{aw},i}\delta_{a,i}+r_{s,i}\right],
+ -b_{\max,i},b_{\max,i}\right).
+\end{equation}
+This update cannot change $\tau[k]$, which has already been computed.
+Magnitude-saturation back-calculation remains enabled in braking modes;
+position-error integration does not. SYSID and compliance set the bias to zero,
+and a rigid-law joint with $k_I=0$ has its bias forced to zero as well.
+
+\subsubsection{Discrete timers and command application}
+A continuous-saturation timer has the recurrence
+$s_{\mathrm{sat}}[k]=s_{\mathrm{sat}}[k-1]+h_k$ while any relevant requested
+torque exceeds its magnitude limit, and resets to zero on an unclipped update.
+In interactive compliance, exceeding the timeout sets an emergency-pending
+flag; that cycle retains the force-mode law and the next cycle processes the
+braking transition. Settling timers similarly require uninterrupted valid
+observations, with the documented large-period reset rule.
+
+The controller writes one six-joint effort command per successful update.
+The plant holds the newest command due at each 0.1~ms physics boundary;
+ten physics steps per control period is the nominal relationship, not an
+assumed fixed number of steps between every pair of asynchronous snapshots.
+These recurrences reproduce the implemented sample-and-hold controller and its
+state updates. They do not discretize the coupled rigid-body/contact plant,
+which remains the responsibility of MuJoCo's integrator.
+
+\section{Friction identification by generalized momentum}
+\label{sec:sysid}
+\source{\sourcepath{hmi/hmi/sysid_engine.py}{lite6_hmi/lite6_hmi/sysid_engine.py}; debugging supervisor SysID
+phases; hardware \code{read} and SysID SHM stream; HMI recording workflow.}
+
+\subsection{Why identify two friction parameters rather than full LuGre?}
+The simulated plant has six LuGre parameters per joint and an unmeasured internal
+state $z$. The deployed feedforward has only $F_v,F_c$. Identifying that reduced
+model directly targets the controller's intended operating regime and avoids
+fitting bristle stiffness/damping and Stribeck parameters from insufficient
+presliding/reversal information.
+
+The estimate uses only settled sliding with $|\dot q|\geq0.08$~rad/s. Since
+$v_s=0.02$~rad/s, the Stribeck exponential at that threshold is $e^{-16}$; with
+the largest $F_s-F_c=0.225$~Nm, the excess torque is about
+$2.53\times10^{-8}$~Nm. This evaluates the actual parameter table; the small
+remaining effect is negligible for the intended sliding fit, without being
+identically zero. At least 0.008~rad of unidirectional travel after a reversal is
+also required. All joints have $F_c/\sigma_0=0.0005$~rad, so that displacement
+corresponds to about 16 bristle decay lengths in the high-speed regime.
+
+The reduced identification model is therefore
+\begin{equation}
+ \tau_{f,i}\simeq F_{v,i}\dot q_i+F_{c,i}\tanh(300\dot q_i),
+ \qquad F_{v,i},F_{c,i}\geq0.
+ \label{eq:fitmodel}
+\end{equation}
+It deliberately does not predict arbitrary low-speed stiction or hysteresis.
+NORMAL integral action handles residual holding error; the identification does
+not claim to recover $F_s,v_s,\sigma_0,\sigma_1$.
+
+\subsection{Bounded Fourier excitation}
+For seven harmonics with $\omega=2\pi f_0$,
+\begin{align}
+ q_i(t)&=q_{i0}+\sum_{l=1}^7\left[
+ \frac{a_{il}}{l\omega}\sin(l\omega t)+
+ \frac{b_{il}}{l\omega}(1-\cos(l\omega t))\right],\\
+ \dot q_i(t)&=\sum_l[a_{il}\cos(l\omega t)+b_{il}\sin(l\omega t)],\\
+ \ddot q_i(t)&=\sum_l l\omega[-a_{il}\sin(l\omega t)+b_{il}\cos(l\omega t)].
+\end{align}
+The full-period position returns to $q_{i0}$ automatically. Coefficients enforce
+$\sum_l a_{il}=0$ and $\sum_l lb_{il}=0$ for rest endpoint velocity and
+acceleration. The additional condition $\sum_l b_{il}/l=0$ centers the Fourier
+position offset over a full period.
+
+A local random generator seeded with 42 creates 64 candidates, mixing harmonic
+decays $1/l$ and $1/\sqrt l$. Amplitudes are limited by the requested excursion and
+joint-limit room with a 10\% margin. Sampled extrema are padded by analytical
+derivative bounds to cover unsampled extrema. If a base waveform exceeds velocity,
+acceleration, or jerk caps, a time stretch is selected from the corresponding
+ratio, square root, or cube root. Duration is snapped to the 1~ms grid and lies
+between 6 and 120~s. Scaling $(a,b,\omega)$ together preserves the position shape
+while slowing its derivatives.
+
+Candidate scoring uses the smallest eigenvalue of the normalized information
+matrix for the two regressors $[\dot q_i/V_{i,\max},\tanh(300\dot q_i)]$ on
+settled samples. The minimum across all joints is maximized, with minimum coverage
+in both directions. This avoids a waveform that excites one joint well but leaves
+another's viscous/Coulomb columns nearly dependent. Full 1~kHz collision preflight
+uses the same planning model and subdivision rule. If necessary, excursions are
+contracted through factors 1.0, 0.8, 0.6, and 0.4; limits are never relaxed to
+obtain a candidate.
+
+\subsection{Momentum identity and regression derivation}
+\label{sec:momentum}
+For the full eight-coordinate model, choose the standard consistent Coriolis
+representation satisfying $\dot M=C+C\T$. This gives
+\begin{align}
+ p_a&=[M(Q)\dot Q]_a+A\dot q,\\
+ \dot p_a&=[M\ddot Q+\dot M\dot Q]_a+A\ddot q\\
+          &=\tau_a-\tau_f-g_a+[C\T\dot Q]_a+\tau_{\mathrm{ext}}.
+ \label{eq:momentum}
+\end{align}
+For a collision-free, externally undisturbed experiment, integrate over
+$[t_a,t_b]$ to obtain
+\begin{equation}
+ y_i=\int_{t_a}^{t_b}\left(\tau_{a,i}+[C\T\dot Q-g]_i\right)\dd t
+       -\bigl[p_i(t_b)-p_i(t_a)\bigr]
+     \simeq F_{v,i}\Delta q_i+F_{c,i}\int_{t_a}^{t_b}\tanh(300\dot q_i)\dd t.
+ \label{eq:regression}
+\end{equation}
+This removes the need to numerically differentiate velocity to estimate joint
+acceleration. It still requires an accurate mass/gravity model, valid measured
+velocity, consistent applied torque, and time alignment. Unknown external torque
+enters the residual with the opposite sign and can be mistaken for friction.
+
+The full mass matrix includes arm--jaw cross terms. Recorded jaw acceleration is
+validated as part of the data schema but is not used in the momentum computation.
+Known armature enters $p_a$ explicitly. Payload is forbidden during SYSID so that
+an unknown carried inertia or gravity load does not become a friction regressor
+error.
+
+For each window of duration $\Delta t_w$, the actual regression row is averaged:
+\begin{equation}
+ X_w=\left[\frac{q_i(t_b)-q_i(t_a)}{\Delta t_w},\quad
+ \frac{1}{\Delta t_w}\int_{t_a}^{t_b}\tanh(300\dot q_i)\dd t\right],\qquad
+ Y_w=y_i/\Delta t_w.
+\end{equation}
+Thus viscous integration uses measured displacement directly. Windows target
+40~ms with 20~ms stride, accepting at least 20~ms contiguous settled data.
+The first and last second of excitation are excluded. At least 200 eligible
+samples and 40 windows per joint are required. Column-normalized design condition
+number must not exceed 1000. The fit solves
+\begin{equation}
+ \min_{F_v,F_c\geq0}\norm{X[F_v,F_c]\T-Y}_2^2
+\end{equation}
+using SciPy's bounded linear least squares. The output includes per-joint RMSE
+and timing diagnostics. It is not automatically written into the active controller.
+Overlapping windows are correlated, so their count should not be treated as the
+number of independent observations in a statistical confidence calculation.
+
+\subsection{Physical time and torque quadrature}
+The stream records the physical step number, simulation time, applied command
+sequence, command age, measured torque, control period, physics lag, arm state,
+and jaw state. The identifier checks
+\begin{equation}
+ t_{\mathrm{sim},k+1}-t_{\mathrm{sim},k}
+       =(n_{k+1}-n_k)10^{-4}\ \mathrm{s}
+\end{equation}
+within $10^{-7}$~s. Duplicate physical steps are removed. ROS time only locates
+the experiment window: its offset relative to simulation time must stay within
+5~ms of the median mapping. A repeated snapshot is never relabeled as new motion
+just because another controller cycle ran.
+
+For measured dynamics and smooth-sign terms, the implementation uses trapezoidal
+quadrature on nonuniform physical timestamps. Applied torque is integrated with
+extra ZOH information. If the command sequence is unchanged across an interval,
+the current applied torque occupies the whole interval. For one sequence change,
+the new-command age, quantized to physics steps, estimates old/new occupancy:
+\begin{equation}
+ I_{\tau,k}=\tau_{k}\Delta t_{\mathrm{old}}
+                  +\tau_{k+1}\Delta t_{\mathrm{new}}.
+\end{equation}
+If more than one sequence increment occurs, the code falls back to trapezoidal
+torque integration; intermediate unseen command history cannot be reconstructed
+exactly. Consequently these cumulative integrals are model-consistent numerical
+integrals rather than universally exact quadrature.
+
+The recording rejects invalid/reset clocks, nonfinite arrays, insufficient temporal
+coverage, and gaps greater than $\max(0.05\ \mathrm{s},5\,\mathrm{median}(\Delta t))$.
+Smaller gaps above $\max(0.01\ \mathrm{s},4\,\mathrm{median}(\Delta t))$ split
+eligible fitting runs. Raw snapshots are saved before fitting as compressed
+\code{.npz} arrays with JSON metadata, without requiring pickle, and exclusive
+file creation avoids overwriting an earlier experiment.
+
+\section{Discrete-event supervision}
+\label{sec:supervision}
+\source{\sourcepath{planner/src/supervisor.cpp}{lite6_planner/src/supervisor.cpp} and
+\sourcepath{studio_planner/src/studio_supervisor.cpp}{lite6_studio_planner/src/studio_supervisor.cpp}, their headers and node
+adapters; \code{SupervisorState.msg}, \code{StudioState.msg}, and command services.}
+
+\subsection{DES interpretation and implementation boundary}
+The continuous plant and controller are abstracted into observed events such as
+motion completion, controller mode entry, fresh/stale feedback, stationary
+settling, and fault detection. A useful formal model is
+\begin{equation}
+ G=(X,\Sigma,\delta,x_0,X_m),\qquad
+ \Sigma=\Sigma_c\mathbin{\dot\cup}\Sigma_{uc},
+\end{equation}
+where $\Sigma_c$ contains ordinary dispatchable operations and $\Sigma_{uc}$
+contains observations/faults that the supervisor cannot prevent. In supervisory
+control theory, a supervisor disables controllable events while admitting
+uncontrollable ones, restricting plant behavior to a specification language
+\cite{des}. For a prefix-closed admissible language $K$, the controllability
+condition is $K\Sigma_{uc}\cap L(G)\subseteq K$.
+
+In this project, enabling conditions are explicit guards under a mutex. The
+supervisor returns effects---send a controller command, cancel an action, or wake
+a worker---which node adapters carry out. Fault observations cannot be rejected
+merely because the current user interface state is inconvenient. ESTOP is an
+always-prioritized operator request that bypasses ordinary optimistic-version
+guards; physically occurring fault events are uncontrollable observations.
+
+The implementation is \emph{DES/SCT-inspired, hand-written supervision}. It does
+not construct a complete plant language, compute a supremal controllable
+sublanguage, or provide a formal nonblocking proof. Mutex serialization and
+guards establish concrete local ordering properties; they do not by themselves
+prove all asynchronous interleavings correct. Timed settling and watchdogs also
+make the practical model richer than a plain untimed finite automaton.
+
+\paragraph{Guarded transitions and observed progress.}
+An ordinary dispatch guard can be viewed as the conjunction
+\begin{equation}
+ \Gamma_{\mathrm{dispatch}}=
+ \Gamma_{\mathrm{owner}}\land\Gamma_{\mathrm{version}}\land
+ \Gamma_{\mathrm{fresh}}\land\Gamma_{\mathrm{mode}}\land
+ \Gamma_{\mathrm{operation}}\land\neg\Gamma_{\mathrm{emergency}}.
+\end{equation}
+The operation term distinguishes ordinary motion, a particular SysID phase,
+and the current Studio worker block. It is evaluated again after expensive
+planning and before controller dispatch: permission at the start of planning
+does not survive an intervening STOP, mode change, or session replacement.
+Sending an effect changes the supervisor into a pending phase; completion
+requires a matching result or fresh physical observation. This separates the
+controllable request event from the uncontrollable completion/failure event.
+
+The debugging mode and motion phase form an explicitly constrained product
+state rather than one large flat list. Studio similarly combines its public
+lifecycle state with worker session, current block, pending pause/stop, and
+recovery phase. The design objectives are exclusive trajectory ownership,
+no ordinary dispatch while emergency recovery is incomplete, and rejection of
+obsolete asynchronous completions. Timeouts turn a missing expected event into
+an explicit fault/recovery transition. They provide bounded waiting at selected
+protocol steps; they do not establish eventual successful motion or recovery
+when fresh feedback, controller health, or scheduling progress is absent.
+
+\subsection{Authority, epochs, revisions, and sessions}
+The supervisor snapshot is authoritative for high-level operation. Controller
+status is authoritative for the controller's actual mode. The GUI issues requests
+and displays observations; neither the GUI nor a successful transport send may
+invent a controller transition.
+
+Four identifiers solve different race problems:
+\begin{itemize}
+\item \code{planner_epoch}: identifies a planner incarnation, rejecting stale
+requests addressed to an earlier process.
+\item \code{revision}: changes on high-level discrete state transitions; a
+nonzero expected revision provides optimistic concurrency control.
+\item \code{controller_epoch} and \code{mode_epoch}: identify controller
+activation and mode transitions. A reactivation must not inherit old action
+ownership or masquerade as completion of a pending mode change.
+\item Action UUIDs, SysID/recovery sessions, Studio worker sessions, compile request
+IDs, and program revisions correlate asynchronous results to the operation that
+created them. Stale completions are ignored rather than advancing a newer operation.
+\end{itemize}
+Zero expected-epoch/revision values bypass the optional check where the interface
+allows it; these fields are correlation guards, not security authentication.
+
+\subsection{Debugging supervisor: orthogonal mode and motion phase}
+The debugging supervisor separates operating mode from motion phase.
+Modes include INITIALIZING, NORMAL, SYSID, ESTOP, RECOVERING, SOFT\_FAULT,
+JOINT\_IMPEDANCE, CARTESIAN\_IMPEDANCE, TEACH, and COMPLIANCE\_SWITCHING.
+The message's MODE\_FAULT constant is reserved and is not entered by the supervisor.
+Motion phases are IDLE, PLANNING, WAITING\_CTC, EXECUTING, and
+CANCELING. A single opaque active motion key prevents overlapping ownership.
+
+\begin{longtable}{P{0.24\linewidth}P{0.31\linewidth}P{0.36\linewidth}}
+\caption{Selected debugging supervisor transitions.}\label{tab:debugfsm}\\
+\toprule Event / source & Required observations & Transition/effect\\
+\midrule\endfirsthead
+\toprule Event / source & Required observations & Transition/effect\\
+\midrule\endhead
+Initial synchronization & Fresh joint state and recognized controller mode & Adopt observed compatible NORMAL/compliance mode; remain initializing otherwise.\\
+Ordinary motion request & NORMAL, actual controller NORMAL, fresh state, no active key, correct context/session & Reserve key; plan; recheck permission before dispatch and on results.\\
+Planning/execution failure & Matching active key & Recoverable ordinary-motion failure can enter SOFT\_FAULT; controller fault or sequence-critical failure takes emergency path.\\
+Compliance entry/exit & Allowed source mode, no conflicting operation, fresh state, valid settings & Enter COMPLIANCE\_SWITCHING; emit controller command; finish on observed target mode.\\
+Definitive compliance rejection & Pending switch & Roll back to compatible observed/pre-switch mode; report rejection.\\
+ESTOP request/fault & Ordinary version guards bypassed for operator ESTOP & Latch reason; cancel active operation; request controller ESTOP.\\
+Begin recovery & Latched ESTOP, fresh observations, controller ESTOP, no active action & New session; wait for continuous rest; clear controller ESTOP; observe NORMAL; settle again.\\
+ACK soft fault & SOFT\_FAULT, fresh observations, no incompatible operation, controller NORMAL & Return to NORMAL; an acknowledgement is not an ESTOP-clear substitute.\\
+\bottomrule
+\end{longtable}
+
+\paragraph{SysID as a supervised protocol.}
+The main sequence is pre-alignment in NORMAL, settle, request SYSID, observe
+SYSID and settle, receive/validate excitation, execute excitation, calculate,
+post-align in SYSID, settle, request NORMAL, observe NORMAL and settle,
+return-align in NORMAL, then complete after settling. Validation has its own
+phase, so a trajectory under review cannot be dispatched through a simultaneous
+request. The excitation start time is accepted only when correlated with the
+active action/session. Calculation failure can still follow the restoration
+sequence and finish in NORMAL with an estimation error; aborting the sequence
+uses the emergency path.
+
+Continuous settling uses speed at most 0.015~rad/s for 0.30~s, resetting after a
+feedback gap above 0.10~s. Typical phase deadlines are 8~s for mode/settle changes,
+15~s for dispatch readiness, 120~s for validation, and 60~s for calculation.
+The supervisor expects different controller modes in different SysID phases;
+an unsolicited SYSID entry is an error, not a reason to silently adopt the mode.
+
+\subsection{Studio supervisor: compiled programs and worker lifecycle}
+Studio states are BOOT\_INIT, IDLE, COMPILED\_READY, RUNNING, PAUSED, STEPPING,
+STOPPING, ESTOP, FAULT, and RECOVERING. The worker executes immutable compiled
+blocks, but the supervisor owns permission to proceed. Auto-load compilation
+blocks RUN, RESUME, STEP, and CLEAR under the same supervisor mutex; a dry-run
+compile does not replace the loaded program or block ordinary execution in that
+same way.
+
+\begin{longtable}{P{0.24\linewidth}P{0.31\linewidth}P{0.36\linewidth}}
+\caption{Selected Studio lifecycle transitions.}\\
+\toprule Event & Guard / physical condition & Result\\
+\midrule\endfirsthead
+\toprule Event & Guard / physical condition & Result\\
+\midrule\endhead
+Compile success with auto-load & Loading still permitted; result correlated & Store program/revision; COMPILED\_READY.\\
+RUN & COMPILED\_READY, loaded program, fresh telemetry, NORMAL controller, stationary, no ESTOP & New worker session; RUNNING from block zero.\\
+STEP & COMPILED\_READY or PAUSED, same physical guards & New session; STEPPING for one compiled block.\\
+PAUSE & RUNNING or STEPPING, not already pending & Set request; worker stops current motion through splice/cancel and confirms rest before PAUSED.\\
+RESUME & PAUSED, fresh stationary NORMAL, loaded program & New session; rejoin/replan remaining motion and RUNNING.\\
+STOP & Applicable active or paused state & Cancel current work, enter STOPPING if needed, discard continuation progress after confirmed stop.\\
+Program completion & Matching session and successful block sequence & Return to ready/idle lifecycle with final progress.\\
+Execution fault & Matching session & FAULT or ESTOP according to whether an emergency is required; cancel further dispatch.\\
+RECOVER & ESTOP with suitable fresh observations & WAIT\_SETTLE, ENABLE\_NORMAL, POST\_SETTLE; then restore ready/idle state.\\
+RESET\_FAULT & Fault-specific guards & Clear recoverable program fault only when controller state is compatible or confirmed restored.\\
+\bottomrule
+\end{longtable}
+
+PAUSE acceptance is not immediate physical stop. The worker normally observes
+the request within its 20~ms polling loop. A gripper operation can defer pause
+until a bounded command/wait resolves; a WAIT block retains its remaining time.
+The default pause deadline is 10~s, stopping deadline 5~s, and recovery-phase
+deadline 8~s. A pause watchdog can escalate to STOPPING, and a failed stop to
+ESTOP. These asynchronous steps explain why state snapshots contain progress and
+detail text in addition to a single state number.
+
+Studio recovery first confirms 0.30~s stationary observation. It records the
+initial controller mode transition counter and checks actual subsequent mode
+telemetry, so an old NORMAL message is not mistaken for successful clearing.
+After observing NORMAL, it requires post-recovery settling, including at least
+0.20~s after the transition. Controller incarnation changes mid-operation invalidate
+the operation; status-sequence checks distinguish stale messages within an epoch.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,
+ box/.style={draw,rounded corners,align=center,text width=23mm,
+ minimum height=15mm,fill=blue!4,inner sep=2mm},
+ arr/.style={-{Latex[length=2mm]},thick}]
+\node[box] (latch) {Latched\\ESTOP};
+\node[box,right=4mm of latch] (rest) {Observe\\continuous rest};
+\node[box,right=4mm of rest] (clear) {Request clear;\\observe\\NORMAL};
+\node[box,right=4mm of clear] (post) {Observe\\post-transition rest};
+\node[box,right=4mm of post] (ready) {Restore\\dispatch permission};
+\draw[arr] (latch)--(rest);
+\draw[arr] (rest)--(clear);
+\draw[arr] (clear)--(post);
+\draw[arr] (post)--(ready);
+\end{tikzpicture}
+\caption{Common recovery protocol abstraction. An authorized recovery request
+and fresh compatible observations are required to leave the first node. NORMAL
+at the controller is an intermediate observation; the supervisor retains
+recovery ownership until its own settling checks finish. Failures or renewed
+emergencies interrupt the sequence. These boxes summarize phases rather than
+introducing new public state enumerations.}
+\end{figure}
+
+\subsection{Unknown outcomes are explicit protocol states}
+An RPC timeout is not equivalent to ``the controller did nothing.'' Ordinary
+controller commands enter a bounded queue with a claim gate. A timeout that
+successfully withdraws an unclaimed request can report a definitive non-application.
+If the RT loop already claimed it and the acknowledgement does not arrive in
+time, the result is \code{ACK_OUTCOME_UNKNOWN}. The status stream exposes
+\code{last_cmd_seq}, command code/result, actual mode, and payload to reconcile
+that uncertainty.
+
+ESTOP uses a separate atomic generation path, bypassing ordinary queue capacity,
+command mutex, waiter cap, and epoch check. The RT loop checks emergency requests
+before and after processing ordinary commands, so a racing clear/mode request
+cannot override an already observed emergency. A timed-out ESTOP remains pending
+and reports unknown outcome until telemetry confirms latching. Supervisors retain
+their high-level latch and may resend when the observed controller is inconsistent.
+Neither an old acknowledgement nor a later action callback is allowed to erase
+the first latched root cause.
+
+\section{Safety, warnings, and fault containment}
+\label{sec:safety}
+\source{Compiler and solver diagnostics; controller admission/runtime checks;
+both supervisors; \code{motion_contract.hpp}; hardware diagnostics and gripper state.}
+
+\subsection{Four different meanings of an unsuccessful request}
+The system distinguishes (i) nonfatal compile warnings, (ii) admission rejection,
+(iii) recoverable planning/program faults, and (iv) emergency controller or
+freshness faults. A warning can accompany an executable program. A rejection
+before action ownership means no motion began. A recoverable fault requires
+explicit acknowledgement/reset. An ESTOP latches a physical-control or supervisory
+emergency and requires the recovery protocol.
+
+In the debugging interface, \code{MotionRejection} is informational and carries
+an action UUID and result code; it is not a state-transition trigger. The supervisor
+decides state changes from the authorized operation and actual observations.
+Studio diagnostics additionally identify compiler stage, source line, column,
+statement, code, and text. Compile failure does not itself mean that the robot
+must enter ESTOP.
+
+\begin{longtable}{P{0.26\linewidth}P{0.32\linewidth}P{0.33\linewidth}}
+\caption{Representative detection layers and consequences.}\\
+\toprule Condition & Detection & Consequence / scope\\
+\midrule\endfirsthead
+\toprule Condition & Detection & Consequence / scope\\
+\midrule\endhead
+Oversized blend, ignored via orientation, nonrest terminal PVA & Geometry/semantic compiler diagnostics & Warning with adjusted or ignored behavior; program may compile.\\
+Feasible numerical early exit & TOPP/collocation primal checks pass but KKT checks incomplete & SUBOPTIMAL warning; no claim of global optimum.\\
+Malformed DSL or resource excess & Parser token/source/diagnostic budgets & Compile rejection before execution. The diagnostic cap is 64 entries.\\
+No IK, branch discontinuity, singular Cartesian path & IK and path-construction checks & Planning error with source context; no controller dispatch.\\
+Reference joint bound or collision & Solver checks and final sampled audits & Compilation/preflight failure.\\
+Malformed/inconsistent trajectory, wrong mode/epoch or busy controller & Non-RT admission plus RT start validation & Definitive rejection or pre-start abort when possible.\\
+Rigid path error or endpoint timeout & 1~kHz trajectory execution & Abort and latched controller stop cause.\\
+Compliance overspeed/position penetration & Measured state against mode limits & ESTOP with joint, observed value, and limit.\\
+Moving impedance deviation & Joint reference offset and measured TCP pose errors & Abort and ESTOP.\\
+Persistent torque saturation & Mode-specific duration tracking after requested torque generation & Stop after configured continuous clipping duration.\\
+Nonfinite feedback/effort, failed command write, controller exception & Controller update and hardware boundary & Failure result, latched status, best-effort safe output and lifecycle ERROR.\\
+Stale state/controller status, incompatible mode, mid-operation epoch change & Source timestamps and supervisor watchdogs & Cancel/stop or fault according to state; no new ordinary dispatch.\\
+Grasp/travel failure & Gripper force/velocity/time logic & Gripper state fault; a waiting Studio block reports execution failure.\\
+\bottomrule
+\end{longtable}
+
+\subsection{Freshness and threshold hierarchy}
+Joint feedback is stale after 0.10~s, measured against its \emph{source} steady-clock
+timestamp. Controller status has a 0.25~s receipt-age limit. Re-reading an old SHM
+register does not renew its age. Future-dated and older observations do not extend
+validity. Controller status publication is nonblocking and periodically retried,
+including retries on transitions. Watchdog detection also depends on the node's
+timer and scheduling: the debugging heartbeat is 100~ms and Studio watchdog is
+50~ms, so a freshness threshold is not an exact upper bound on reaction latency.
+
+The speed hierarchy is intentional:
+\begin{equation}
+ 0.015\ \mathrm{rad/s}\quad\text{(planner settle)}
+ <0.03\quad\text{(controller entry)}
+ \leq0.05\quad\text{(clear ESTOP)}.
+\end{equation}
+It provides headroom between observations sampled by a slower supervisor and the
+actual 1~kHz admission decision. NORMAL's 0.02~rad/s rigid goal tolerance is a
+separate endpoint-success threshold.
+
+Interactive compliance uses measured speed cap 3.0~rad/s and 0.01~rad hard-limit
+penetration allowance, with nominal 1~s saturation timeout. Moving impedance has
+the same speed/position allowance plus its task and joint deviation envelopes.
+These are distinct from planned reference caps. A slower reference alone cannot
+prevent overspeed caused by an external push, which is why measured guards remain.
+
+\subsection{What is checked, and what is not guaranteed}
+No general torque-constrained TOPP is implemented: planning caps are kinematic.
+The controller's torque saturation and tracking checks handle dynamically demanding
+motions at runtime, so a kinematically feasible motion can still fail physically.
+Similarly, offline Coal checks are not online collision sensing. Interactive
+compliance can be displaced away from the planned geometry; its measured envelopes
+and joint walls do not guarantee obstacle clearance.
+
+The planning world does not track carried-object swept volume or all moving scene
+objects. A successful grasp estimate is based on sustained local contacts, not a
+proof of grasp wrench closure for every future acceleration. A payload command
+is an assumed load model, not an independent mass measurement. These limitations
+matter when interpreting manipulation demos as engineering evidence.
+
+Hardware diagnostics distinguish severe errors from timing warnings. A physical
+snapshot older than 100~ms causes hardware ERROR; nonfinite effort and command
+queue overflow also cause errors. Diagnostics warn when physics lag exceeds 2~ms
+or command-write age exceeds 5~ms. Such warnings expose scheduling degradation;
+they are not all direct supervisor ESTOP triggers. A lifecycle failure may require
+reactivation before fresh status can support ordinary recovery.
+
+\section{Software architecture, communication, and concurrency}
+\label{sec:software}
+\source{\code{simulation_exchange.hpp}, \code{shm_registers.hpp},
+\code{shm_bridge.cpp}, hardware/controller sources, planner node adapters, and
+Python SHM/ROS clients.}
+
+\subsection{Data plane and command plane}
+ROS actions/services carry discrete commands and finite trajectory objects.
+Shared memory carries high-frequency state snapshots, visualization references,
+mouse perturbations, and SysID time series. This keeps continuous telemetry out
+of ordinary serialized ROS topic traffic while retaining ROS request/reply,
+action feedback, and lifecycle integration for coordination.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,node distance=8mm and 12mm,
+ box/.style={draw,rounded corners,align=center,minimum height=10mm,text width=43mm,fill=blue!4},
+ arr/.style={-{Latex[length=2mm]},thick}]
+\node[box] (hmi) {Debugging HMI\\or Studio IDE};
+\node[box,right=of hmi] (sup) {Selected planner\\and supervisor};
+\node[box,below=of sup] (ctc) {1 kHz arm controller\\ROS 2 control interfaces};
+\node[box,below=of ctc] (hw) {Hardware adapter\\command queue / snapshots};
+\node[box,below=of hw] (plant) {10 kHz MuJoCo owner\\LuGre and gripper control};
+\node[box,left=of hw] (shm) {POSIX shared memory\\state / shadow / SysID};
+\node[box,left=of plant] (viewer) {Native viewer\\separate rendering data};
+\draw[arr] (hmi)--node[above]{requests}(sup);
+\draw[arr] (sup)--node[right]{actions / services}(ctc);
+\draw[arr] (ctc)--(hw);
+\draw[arr] (hw)--node[right]{timestamped effort}(plant);
+\draw[arr] (plant.east) -- ++(10mm,0) |- node[pos=0.25,right]{state} (hw.east);
+\draw[arr] (hw)--(shm);
+\draw[arr] (ctc.west) -| (shm.north);
+\draw[arr] (shm.north) -- (hmi.south);
+\draw[arr] (shm)--(viewer);
+\draw[arr,dashed] (viewer.south) -- ++(0,-9mm)
+  -| node[pos=0.25,below]{perturbation SHM} (plant.south);
+\end{tikzpicture}
+\caption{Logical communication paths. Reverse status/action feedback paths and
+the separate gripper ROS service are omitted to keep the ownership diagram readable.
+Only the physics thread mutates the live simulation data.}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Principal interfaces, using source names.}
+\small
+\begin{tabularx}{\linewidth}{P{0.57\linewidth}Y}
+\toprule Interface & Role\\
+\midrule
+\code{/industrial_motion} & Debugging motion action.\\
+\code{/supervisor/command}, \code{/supervisor/state} & Debugging supervisory events and snapshots.\\
+\code{/studio/compile}, \code{/studio/command}, \code{/studio/state} & Compile/load, Studio events, execution telemetry.\\
+\code{/ctc_controller/follow_joint_trajectory} & Rigid sampled-PVA execution action.\\
+\code{/ctc_controller/follow_impedance_trajectory} & Moving impedance action, gains, wrench, endpoint behavior.\\
+\code{/ctc_controller/splice_joint_trajectory} & Correlated future tail replacement for pause.\\
+\code{/ctc_controller/command}, \code{/ctc_controller/status} & RT-applied mode/payload command handshake and actual controller observations.\\
+\code{/gripper/command}, \code{/gripper/state} & Independent jaw command and physical completion feedback.\\
+\code{/simulation/diagnostics} & Physics activity, lag, command age, scheduling, and faults.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Physics thread ownership and causality}
+Only the physics thread touches live \code{mjData}. ROS~2 control's hardware
+\code{read()} receives a complete snapshot, while \code{write()} enqueues effort
+with a monotonically increasing sequence and steady-clock issue time. The
+single-producer/single-consumer (SPSC) queue reports full capacity rather than
+overwriting commands. At a step boundary, physics consumes commands whose issue
+times are due, and uses the newest due command for that step.
+
+This timestamp rule is crucial during catch-up. If the host wakes late, physics
+still executes fixed 0.1~ms steps. A command issued now is not applied retroactively
+to an overdue historical step. If several commands are already due at one boundary,
+the last due one wins; the design preserves causality, not a promise that every
+submitted command occupies a physics interval.
+
+The physics clock is paced by absolute steady-clock deadlines to avoid accumulating
+relative-sleep drift. The initial pose is held until the first effective effort
+command. A requested FIFO priority of 60 is configured for physics, with diagnostics
+when scheduling privileges are unavailable. Stack prefaulting, reduced Linux timer
+slack, and a short catch-up yield help latency. These mechanisms are real-time
+engineering measures, not evidence of a certified worst-case execution time.
+Visual/diagnostic snapshots are published at approximately 1~kHz, while physical
+state exchange can update each substep.
+
+\subsection{Triple buffers, atomic-word registers, and streams}
+Three communication primitives serve distinct purposes.
+
+\paragraph{In-process latest snapshot.}
+\code{LatestSnapshot<T>} is a triple buffer with front, middle, and back slots.
+The producer writes its exclusive back slot and atomically exchanges it with the
+middle slot. The consumer takes a dirty middle slot by another exchange. No
+thread reads a slot concurrently being written. It is SPSC, and additional
+readers need separate instances. The purpose is the newest complete state, not
+lossless history.
+
+\paragraph{Cross-process snapshot register.}
+\code{ShmSeqRegister<T>} stores trivially copyable POD values as atomic 64-bit
+words with a sequence counter. A writer marks an odd sequence, writes the words,
+then releases an even sequence. A reader accepts a snapshot only if matching
+even sequence values surround its word reads. Atomic payload words avoid the C++
+data race that a naive seqlock with concurrently accessed non-atomic payload would
+have. Reads have bounded retries (64 by default) and can fail; they are not
+guaranteed to obtain a fresh value on every attempt. Each register requires a
+single writer even though a segment can contain registers with different owners.
+
+\paragraph{Cross-process history stream.}
+\code{ShmSpscRing<T,Capacity>} publishes entries with release/acquire head/tail
+ordering. The SysID capacity is 16,384 samples. A full ring increments a dropped
+counter and rejects the push; therefore ``lossless'' means lossless when the
+consumer keeps up, not unbounded retention. Consumer-active and heartbeat fields
+control streaming. The Python client accesses the native bridge rather than
+reimplementing C++ atomic synchronization through ordinary Python memory reads.
+
+The state segment contains joint, visual, and shadow-reference registers and is
+mapped read-only by external consumers. The viewer owns the perturbation segment,
+which physics maps read-only. The SysID ring has producer/consumer writable
+metadata appropriate to its streaming role. SHM headers carry magic, version,
+size, and initialization state; mappings are rejected on incompatible layout.
+Namespaced segments permit isolated robot instances when all associated process
+and ROS identifiers are configured consistently.
+
+\subsection{Controller command ownership and object lifetime}
+Ordinary ROS callbacks may allocate and lock; the 1~kHz update avoids blocking
+service waits and does not construct ROS action results. A service gateway
+serializes ordinary command producers and limits concurrent waiters, leaving
+executor capacity for ESTOP and other callbacks. The bounded RT command ring is
+therefore used according to its single-producer ownership assumption. The RT
+consumer validates activation epoch, emergency generation, claim status, current
+mode, speed, and busy state before applying an edge-triggered command.
+
+Trajectory objects are allocated in non-RT code and handed over through
+\code{RealtimeBuffer}. The RT loop uses raw pointers while non-RT ownership keeps
+objects alive. Retired execution objects remain owned until the RT-seen pointer
+and reference ownership permit reclamation. This avoids destroying a large
+trajectory vector in the control update. Action feedback/results are constructed
+by non-RT monitor callbacks. Fixed-size six-/eight-coordinate scratch objects and
+per-cycle dynamics caches reduce repeated work in the law evaluation.
+
+This architecture supports an allocation-conscious update path. It does not
+prove that every library call, failure path, operating-system interaction, or
+future modification meets a hard real-time deadline. The present document makes
+no runtime allocation-count or timing-test claim.
+
+\subsection{Planner and GUI concurrency}
+Planning and compilation are computationally expensive and belong outside the
+torque loop. Supervisor state mutations are serialized, while workers query
+session-scoped permissions before dispatch. Studio additionally guards dispatch
+against concurrent STOP/ESTOP/session supersession. Separate callback groups
+allow telemetry, service handling, compilation, and action responses to proceed
+without a long compile monopolizing the state observer.
+
+Cancellation predicates are checked inside solver and verification loops, allowing
+obsolete work to stop cooperatively. Model data workspaces are local to planning
+operations. Immutable compiled blocks retain source and geometry metadata across
+worker activity; stale results must match session/program identifiers before they
+can alter authoritative state.
+
+Python HMIs separate ROS/SHM work from presentation and expose the supervisor's
+permissions. A disabled button is useful feedback, but it is not the only guard:
+the planner and controller independently validate the request. Visualization
+reads measured state and shadow reference through snapshots; it does not share
+the physics thread's mutable rendering/physics data object. Mouse interaction is
+communicated as a perturbation descriptor and recomputed against the live state
+by the physics owner.
+
+\section{Cross-layer design implications}
+The central contract is a chain of distinct evidence: a valid source program,
+a feasible sampled reference, controller admission, successful torque writes,
+and physically observed completion. None of these stages substitutes for the
+next. A compile warning can coexist with a valid reference; a valid reference
+can fail under contacts; an action transport acknowledgement can precede actual
+mode entry; a reference endpoint can be reached before the robot settles.
+
+Several implementation choices reinforce this separation. The planner retains
+geometry and source provenance rather than only flattened samples. The controller
+publishes actual modes and trajectory clocks. The physics thread preserves command
+causality during catch-up. Identification integrates physical time rather than GUI
+arrival time. Supervisors retain versioned sessions and distinguish unknown command
+outcomes from definite rejection. Together these choices make failures attributable
+to a specific layer without assuming a perfectly synchronous distributed system.
+
+The strongest mathematical claims in this document are local and explicit:
+constant-jerk phase integration, frozen-velocity LuGre state evolution, cubic
+collocation identities, the momentum identity under a consistent rigid-body model,
+and the sign of the regularized damping power. Numerical path feasibility,
+global planning optimality, complete collision avoidance, and whole-system
+passivity require additional qualifications. Production test scripts may provide
+empirical evidence, but their inventory or comments are not treated here as
+proof of those broader properties.
+
+\appendix
+\section{Implementation reference}
+\label{app:sources}
+Source locators below use neutral component labels and model filenames. Their
+exact repository paths, relative to \code{src/}, are retained in the non-rendered
+second argument of each \code{sourcepath} command in this LaTeX source. Function
+names remain literal implementation identifiers and provide navigation anchors
+for the corresponding models, algorithms, and interfaces.
+
+\small
+\begin{longtable}{P{0.54\linewidth}P{0.39\linewidth}}
+\caption{Implementation reference map.}\\
+\toprule Source & Technical content\\
+\midrule\endfirsthead
+\toprule Source & Technical content\\
+\midrule\endhead
+\sourcepath{description/mujoco/robot.xml}{lite6_description/mujoco/lite6.xml} and \sourcepath{description/mujoco/scene.xml}{lite6_description/mujoco/scene.xml}
+& Plant step, actuators, armature, contacts, jaws, physical grasp objects.\\
+\sourcepath{description/urdf/robot.urdf}{lite6_description/urdf/lite6.urdf}, \sourcepath{description/urdf/robot_arm.urdf}{lite6_description/urdf/lite6_arm.urdf}, \sourcepath{description/tools/generate_arm_model.py}{lite6_description/tools/generate_arm_model.py}
+& Full dynamics versus fixed-finger swept-envelope planning model; TCP placement.\\
+\sourcepath{hardware/include/hardware/lugre_friction.hpp}{lite6_hardware/include/lite6_hardware/lugre_friction.hpp}
+& \code{LuGreFriction::step}; parameters and exponential bristle update.\\
+\sourcepath{hardware/src/mujoco_system.cpp}{lite6_hardware/src/lite6_mujoco_system.cpp}
+& \code{physics_loop}, \code{read}, \code{write}; independent physics, clock pairing, SHM and diagnostics.\\
+\sourcepath{hardware/src/gripper_control.cpp}{lite6_hardware/src/gripper_control.cpp}
+& \code{step}, \code{grasp_contact}; reference drive, force envelope, grasp-state logic.\\
+\sourcepath{kinematics/src/kinematics_engine.cpp}{lite6_kinematics/src/kinematics_engine.cpp}
+& \code{raw_inverse_kinematics}, \code{solve_optimal_ik}, singularity and collision queries.\\
+\sourcepath{kinematics/config/kinematic_limits.yaml}{lite6_kinematics/config/kinematic_limits.yaml}, \sourcepath{kinematics/config/ik_config.yaml}{lite6_kinematics/config/ik_config.yaml}, \sourcepath{kinematics/config/robot.srdf}{lite6_kinematics/config/lite6.srdf}
+& Reference bounds, Jacobian threshold, weights, ground geometry, excluded pairs.\\
+\sourcepath{planner/src/motion_planner.cpp}{lite6_planner/src/motion_planner.cpp}
+& Debugging command conversion and shared compiler dispatch.\\
+\sourcepath{studio_planner/src/dsl_parser.cpp}{lite6_studio_planner/src/dsl_parser.cpp} and \sourcepath{studio_planner/include/studio_planner/dsl_parser.hpp}{lite6_studio_planner/include/lite6_studio_planner/dsl_parser.hpp}
+& Parsing, semantics, bounded diagnostics, resource limits.\\
+\sourcepath{studio_planner/src/curve_geometry.cpp}{lite6_studio_planner/src/curve_geometry.cpp}
+& Cartesian primitives, Bezier/Hermite blends, SO(3) derivatives, restricted paths.\\
+\sourcepath{studio_planner/src/s_curve_solver.cpp}{lite6_studio_planner/src/s_curve_solver.cpp}
+& Rest-to-rest phase profiles and normalized multi-axis stroke.\\
+\sourcepath{studio_planner/src/third_order_otg.cpp}{lite6_studio_planner/src/third_order_otg.cpp}
+& Displacement bounds, blocked intervals, bounded-position search, synchronization.\\
+\sourcepath{studio_planner/src/joint_pva_solver.cpp}{lite6_studio_planner/src/joint_pva_solver.cpp}
+& Segment oracle, pinned/free derivatives, projected optimization, final sampling.\\
+\sourcepath{studio_planner/src/topp_jerk_solver.cpp}{lite6_studio_planner/src/topp_jerk_solver.cpp}
+& Reachability warm start, cubic timing, banded IPM, midpoint refresh and finite verification.\\
+\sourcepath{studio_planner/src/cartesian_collocation_solver.cpp}{lite6_studio_planner/src/cartesian_collocation_solver.cpp}
+& IK-chain DP, bordered banded IPM, TCP derivatives, mesh and collision recovery.\\
+\sourcepath{studio_planner/src/program_compiler.cpp}{lite6_studio_planner/src/program_compiler.cpp}
+& Route selection, common verifier, \code{plan_pause_splice}, \code{replan_remaining_block}.\\
+\sourcepath{controllers/src/ctc_controller.cpp}{lite6_controllers/src/ctc_controller.cpp}
+& \code{update_and_write_commands}, payload, dynamics caches, damping helper, RT command handshake.\\
+\sourcepath{controllers/src/compliance_control.cpp}{lite6_controllers/src/compliance_control.cpp}
+& Joint/Cartesian/teaching laws, rotational potential gradient, compliance stopping.\\
+\sourcepath{controllers/src/impedance_trajectory.cpp}{lite6_controllers/src/impedance_trajectory.cpp}
+& Moving impedance, filters, deviation and endpoint logic.\\
+\sourcepath{controllers/src/trajectory_execution.cpp}{lite6_controllers/src/trajectory_execution.cpp}
+& Admission, ZOH playback, splice adoption, cancellation, path/goal checks, deferred results.\\
+\sourcepath{hardware/config/ros2_controllers.yaml}{lite6_hardware/config/ros2_controllers.yaml}, \sourcepath{hardware/config/controllers_compliance_mode.yaml}{lite6_hardware/config/controllers_compliance_mode.yaml}, \sourcepath{hardware/config/gripper.yaml}{lite6_hardware/config/gripper.yaml}
+& Gains, integral bounds, payload filter, compliance limits, gripper parameters.\\
+\sourcepath{hmi/hmi/sysid_engine.py}{lite6_hmi/lite6_hmi/sysid_engine.py}
+& Fourier generation, physical sample validation, momentum-window least squares.\\
+\sourcepath{planner/src/supervisor.cpp}{lite6_planner/src/supervisor.cpp} and \sourcepath{planner/src/planner_node.cpp}{lite6_planner/src/lite6_planner_node.cpp}
+& Debugging DES state, effects, SysID/recovery protocol, ROS adaptation.\\
+\sourcepath{studio_planner/src/studio_supervisor.cpp}{lite6_studio_planner/src/studio_supervisor.cpp} and \sourcepath{studio_planner/src/studio_planner_node.cpp}{lite6_studio_planner/src/studio_planner_node.cpp}
+& Studio state, worker ownership, compile loading, pause/resume and command reconciliation.\\
+\sourcepath{interfaces/include/interfaces/motion_contract.hpp}{lite6_interfaces/include/lite6_interfaces/motion_contract.hpp} and \sourcepath{interfaces/include/interfaces/compliance_validation.hpp}{lite6_interfaces/include/lite6_interfaces/compliance_validation.hpp}
+& Shared timing, freshness, payload, gain and wrench contracts.\\
+\sourcepath{interfaces/include/interfaces/shm_registers.hpp}{lite6_interfaces/include/lite6_interfaces/shm_registers.hpp}, \sourcepath{interfaces/src/shm_bridge.cpp}{lite6_interfaces/src/shm_bridge.cpp}, \sourcepath{interfaces/python/shm_client.py}{lite6_interfaces/python/lite6_shm_client.py}
+& Atomic-word snapshots, SPSC stream, ABI lifecycle and Python native bridge.\\
+\sourcepath{hardware/include/hardware/simulation_exchange.hpp}{lite6_hardware/include/lite6_hardware/simulation_exchange.hpp}
+& In-process SPSC command queue and exclusive-slot triple buffer.\\
+\sourcepath{interfaces/msg/ControllerStatus.msg}{lite6_interfaces/msg/ControllerStatus.msg}, \sourcepath{interfaces/msg/SupervisorState.msg}{lite6_interfaces/msg/SupervisorState.msg}, \sourcepath{interfaces/msg/StudioState.msg}{lite6_interfaces/msg/StudioState.msg}, action/service definitions
+& Actual status fields, mode/result enumerations, correlation identifiers and public contracts.\\
+\bottomrule
+\end{longtable}
+\normalsize
+
+\section{Building this document}
+This document uses ordinary pdfLaTeX packages, native TikZ diagrams, and the
+provided vector PDF plots in \code{docs/figures/}. No shell escape or BibTeX database
+is required. From the workspace root:
+\begin{lstlisting}
+latexmk -pdf -interaction=nonstopmode -halt-on-error \
+  -outdir=/tmp/six-axis-robot-document docs/six_axis_robot_technical_document.tex
+\end{lstlisting}
+The four PDF plots are reproducible with NumPy and Matplotlib by running
+\code{python3 docs/generate_figures.py}. The generator reads the production
+joint-1 friction parameters and implements the documented frozen-velocity
+recurrence. Its planning plots use explicitly declared illustrative parameters.
+These are deterministic mathematical illustrations, not stored simulation-test
+results. Distribute the \code{figures/} directory with the LaTeX source, or use
+the compiled PDF for a single-file copy. In an extracted standalone source
+bundle, run \code{latexmk -pdf six_axis_robot_technical_document.tex} from its
+root directory; the existing plots suffice. Regenerating plots requires the
+original workspace so the production friction header can be read.
+
+This builds documentation only and does not rebuild ROS packages or launch the
+robot. Keep generated auxiliary files outside the source tree. The PDF can be
+copied alongside the source for distribution. The source-map appendix should be
+reviewed whenever the implementation changes; repository overview prose is not
+a substitute for checking the named functions and contracts.
+
+\begin{thebibliography}{9}
+\bibitem{lugre}
+C. Canudas de Wit, H. Olsson, K. J. \AA str\"om, and P. Lischinsky,
+``A New Model for Control of Systems with Friction,''
+\emph{IEEE Transactions on Automatic Control}, vol.~40, no.~3, pp.~419--425, 1995.
+\url{https://lup.lub.lu.se/search/ws/files/6363840/8498924.pdf}.
+Background for the dynamic-friction family; implementation-specific equations,
+integration, and parameters are traced to the local source.
+
+\bibitem{toppra}
+H. Pham and Q.-C. Pham,
+``A New Approach to Time-Optimal Path Parameterization based on Reachability Analysis,''
+arXiv:1707.07239; published in \emph{IEEE Transactions on Robotics}, 2018.
+\url{https://arxiv.org/abs/1707.07239}.
+Background for reachability initialization; the project's third-order banded
+transcription and acceptance rules are described from its own implementation.
+
+\bibitem{des}
+P. J. Ramadge and W. M. Wonham,
+``Supervisory Control of a Class of Discrete Event Processes,''
+\emph{SIAM Journal on Control and Optimization}, vol.~25, no.~1, pp.~206--230, 1987.
+\url{https://www.me.psu.edu/ray/me597DESandSymbolicDyn/ramadgeWonhamJan1987.pdf}.
+Background for the controllable/uncontrollable-event interpretation; no formal
+supervisor synthesis is claimed for the code described here.
+\end{thebibliography}
+\end{document}
