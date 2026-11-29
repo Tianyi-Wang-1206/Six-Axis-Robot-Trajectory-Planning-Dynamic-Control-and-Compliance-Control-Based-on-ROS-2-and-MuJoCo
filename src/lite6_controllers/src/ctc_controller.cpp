@@ -25,8 +25,8 @@ controller_interface::CallbackReturn Lite6CTCController::on_init()
   auto_declare<std::vector<double>>("ki", {5000.0, 5000.0, 3500.0, 1750.0, 750.0, 400.0});
   auto_declare<std::vector<double>>("antiwindup_gain", {10.0, 10.0, 10.0, 10.0, 10.0, 10.0});
   auto_declare<std::vector<double>>("integral_max_effort", {12.5, 12.5, 8.5, 4.25, 1.75, 0.9});
-  auto_declare<std::vector<double>>("friction_v_nominal", {1.002, 1.009, 0.506, 0.201, 0.101, 0.051});
-  auto_declare<std::vector<double>>("friction_c_nominal", {1.499, 1.498, 0.999, 0.499, 0.200, 0.099});
+  auto_declare<std::vector<double>>("friction_v_nominal", {1.000, 1.000, 0.500, 0.200, 0.100, 0.050});
+  auto_declare<std::vector<double>>("friction_c_nominal", {1.500, 1.500, 1.000, 0.500, 0.200, 0.100});
   auto_declare<std::vector<double>>("armature", {0.1, 0.1, 0.1, 0.1, 0.1, 0.1});
 
   auto_declare<std::vector<double>>("max_effort", {50.0, 50.0, 32.0, 32.0, 32.0, 20.0});
