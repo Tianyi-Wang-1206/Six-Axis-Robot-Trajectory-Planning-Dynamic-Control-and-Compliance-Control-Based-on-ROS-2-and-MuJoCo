@@ -1431,7 +1431,7 @@ TEST(DslDiagnosticContractTest, EveryMalformedProgramReportsExactFirstError)
     {"nullspace damping", "ImpedanceCartesian(" + gains + ", null_damping=-1) " + inner + "\n",
       "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
     {"wrench dimension", "ImpedanceCartesian(" + gains + ", wrench_ff=[0,0,1]) " + inner + "\n",
-      "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
+      "ERR_SYNTAX", LEX, 1, "Expected ',' between vector elements"},
     {"wrench magnitude", "ImpedanceCartesian(" + gains + ", wrench_ff=[0,0,1e4,0,0,0]) " + inner + "\n",
       "ERR_IMPEDANCE_GAIN", SEM, 1, ""},
     {"hold boolean", "ImpedanceCartesian(" + gains + ", hold=maybe) " + inner + "\n",
