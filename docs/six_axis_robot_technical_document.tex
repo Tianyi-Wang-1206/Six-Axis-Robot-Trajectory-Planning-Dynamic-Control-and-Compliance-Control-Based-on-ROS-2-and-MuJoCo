@@ -637,8 +637,10 @@ wrapping of large commanded angles. Three-point circles validate distinct points
 non-collinearity, radius, and arc order. The via point controls position; its
 orientation is ignored with a diagnostic when supplied.
 
-Corner blending trims neighboring primitives, generally limiting trim to 45\%
-of either adjacent segment. Oversized or ineffective radii produce
+Cartesian corner blending caps trim at 42\% of each adjacent primitive's
+pseudo-length. Joint corner blending instead caps trim at 45\% of each adjacent
+joint segment's Euclidean length and uses the smaller incoming/outgoing trim
+symmetrically. Oversized or ineffective radii produce
 \code{WARN_BLEND_CLAMPED} or \code{WARN_BLEND_IGNORED}. Near reversals beyond
 165 degrees are not admitted as ordinary blends because a near-hairpin needs a
 rest stop or a different path. Joint blending translates a requested TCP-space
@@ -1420,11 +1422,16 @@ remain in force; therefore the reference stopping distance $v_0^2/(2d_i)$ is not
 a guaranteed measured stop distance under saturation or external loading. The
 brake tracker does not perform an online collision-avoiding replan.
 
-Ordinary rigid cancellation keeps ownership until the reference and measured
-motion have settled, then reports cancellation. Its internal braking reference
+Ordinary rigid cancellation normally keeps ownership until the braking reference
+speed is below $10^{-4}$~rad/s and measured speed is at most 0.015~rad/s, then
+reports cancellation. It also completes cancellation immediately if execution
+never started or the controller has left the goal's original mode. Thus a
+canceled action alone does not certify physical rest; the supervisor must still
+observe settling before subsequent dispatch. Its internal braking reference
 can run while the original NORMAL/SYSID mode remains in effect; it should not be
-described as identical to a latched ESTOP. The rigid cancel path has a 1.5~s
-stopping timeout. A moving compliance exit uses COMPLIANCE\_STOPPING, restoring
+described as identical to a latched ESTOP. While that mode remains active, the
+rigid cancel path has a 1.5~s stopping timeout. A moving compliance exit uses
+COMPLIANCE\_STOPPING, restoring
 NORMAL only after reference speed is below $10^{-4}$~rad/s and measured speed
 is at most 0.015~rad/s, otherwise latching ESTOP on the 1.5~s timeout.
 
@@ -1741,14 +1748,26 @@ term multiplies reference velocity. This is the implemented powered tracking
 feedforward, not a separate reference-state RNEA call and not full operational-space
 inverse dynamics. The default $\gamma=1$. No torque integral is used.
 
-The gain/wrench filter has
-$\tau_f=\min(0.10,\max(0.02,T_{\mathrm{transition}}/2))$~s and coefficient
-$1-e^{-\Delta t/\tau_f}$. The code caches reference FK/Jacobian results while
+The shared transition contract permits a requested duration
+$T_{\mathrm{request}}\in[0,5]$~s; the DSL default is 0.3~s. At controller entry,
+zero selects the shared 0.3~s default rather than disabling the transition:
+\begin{equation}
+ T_{\mathrm{active}}=\begin{cases}
+ T_{\mathrm{request}},&T_{\mathrm{request}}>0,\\
+ 0.3\ \mathrm{s},&T_{\mathrm{request}}=0.
+ \end{cases}
+\end{equation}
+The gain/wrench filter uses
+$\tau_f=\min(T_{f,\mathrm{cfg}},\max(0.02\ \mathrm{s},T_{\mathrm{active}}/2))$
+and coefficient $1-e^{-\Delta t/\tau_f}$, where
+\code{impedance_execution.filter_time_constant} defaults to
+$T_{f,\mathrm{cfg}}=0.10$~s. A zero request therefore gives a 0.10~s filter
+time constant with the supplied configuration. The 0.02~s floor applies to the
+inner expression; a smaller positive configured cap can reduce the final time
+constant below it. The code caches reference FK/Jacobian results while
 reference PVA inputs relevant to that cache remain unchanged.
 
-The shared transition contract permits $T_{\mathrm{transition}}\in[0,5]$~s;
-the DSL default is 0.3~s. A zero entry-transition duration does not remove the
-gain/wrench filter's 0.02~s lower bound. Feedforward wrench is a six-component
+Feedforward wrench is a six-component
 LOCAL\_WORLD\_ALIGNED TCP vector, with each force component bounded by 30~N in
 magnitude and each torque component by 5~Nm; these are componentwise limits,
 not vector-norm limits.
@@ -1771,9 +1790,13 @@ force or a formal contact-stability guarantee.
 
 \paragraph{Completion semantics.}
 The endpoint must physically settle, not merely reach the last array element.
-The default stationary threshold is 0.015~rad/s for 0.3~s within a 5~s endpoint
-allowance. Nominal pose envelopes are 0.05~m and 0.25~rad, under hard deviation
-caps of 0.12~m, 0.60~rad, and 0.80~rad per joint. For transition back to NORMAL,
+With the supplied configuration, both endpoint behaviors require measured joint
+speed at most 0.015~rad/s for
+0.3~s within a 5~s endpoint allowance, and retain the hard deviation caps of
+0.12~m, 0.60~rad, and 0.80~rad per joint. Holding the final Cartesian impedance
+equilibrium uses this speed-based settling test without an additional nominal
+pose-tolerance test. Transition back to NORMAL additionally checks nominal pose
+tolerances of 0.05~m and 0.25~rad, with the following allowances:
 soft or biased task axes receive stiffness-dependent equilibrium tolerances
 roughly proportional to $(|w_{\mathrm{ff}}|+w_{\mathrm{stiction}})/K$, capped by
 the hard deviation envelope. Near-zero-stiffness force axes rely on deviation
@@ -1887,8 +1910,9 @@ bounded integral bias to match the preceding applied effort. Excess bias decays 
  b_{\mathrm{rec}}(t)=\tfrac12[1+\cos(\pi t/T_r)]b_{\mathrm{excess}},
  \qquad 0\leq t\leq T_r,
 \end{equation}
-with duration bounded to 0.20--0.50~s. Measured-velocity PD damping remains active.
-The moving-impedance endpoint transition has its own recapture/slew path, so not
+with duration bounded to 0.20--0.50~s. This bias-matching helper disables transition
+slew; measured-velocity PD damping remains active. The moving-impedance endpoint
+transition has its own recapture/slew path, so not
 every transition uses this same bias-matching helper. Rigid execution clears
 residual entry slew and recovery bias when starting its verified trajectory.
 
@@ -2052,11 +2076,13 @@ For a filtered scalar or vector setting $\theta$, the general recurrence is
 \end{equation}
 The newly computed $\theta[k]$ is used immediately. Interactive compliance uses
 its configured $T_f=0.15$~s. Moving impedance uses
-$T_f=\min(0.10,\max(0.02,T_{\mathrm{transition}}/2))$~s by default, for stiffness,
+$T_f=\min(0.10\ \mathrm{s},\max(0.02\ \mathrm{s},T_{\mathrm{active}}/2))$
+with the supplied filter configuration, for stiffness,
 damping ratios, regularized damping strength, and wrench. On entry to moving
 impedance, the filter state is initialized directly from the first trajectory
 sample; the recurrence applies to later changes rather than ramping the initial
-sample from zero.
+sample from zero. Interactive mode entry likewise initializes its filtered
+settings from the requested values; subsequent setting changes are filtered.
 
 The two joint-space laws are evaluated as
 \begin{align}
@@ -2149,12 +2175,24 @@ position-error integration does not. SYSID and compliance set the bias to zero,
 and a rigid-law joint with $k_I=0$ has its bias forced to zero as well.
 
 \subsubsection{Discrete timers and command application}
-A continuous-saturation timer has the recurrence
-$s_{\mathrm{sat}}[k]=s_{\mathrm{sat}}[k-1]+h_k$ while any relevant requested
-torque exceeds its magnitude limit, and resets to zero on an unclipped update.
-In interactive compliance, exceeding the timeout sets an emergency-pending
-flag; that cycle retains the force-mode law and the next cycle processes the
-braking transition. Settling timers similarly require uninterrupted valid
+Rigid execution maintains a separate continuous-saturation timer for each joint:
+\begin{equation}
+ s_i[k]=\begin{cases}
+ s_i[k-1]+h_k,&|\widetilde\tau_i[k]|>\tau_{i,\max},\\
+ 0,&\text{otherwise}.
+ \end{cases}
+\end{equation}
+An active, noncanceling rigid goal fails when any one timer reaches its configured
+timeout (1~s by default). Alternating clipping between different joints therefore
+does not accumulate in one shared rigid timer. Interactive compliance and moving
+impedance instead each use a single timer that advances while \emph{any} joint
+clips and resets only when no joint clips. Interactive compliance triggers when
+that timer exceeds its timeout: it sets an emergency-pending flag, retains the
+force-mode law for that cycle, and processes braking on the next cycle. Moving
+impedance fails when its timer reaches the timeout. These saturation watchdogs
+are mode/execution specific; idle NORMAL holding has effort clipping and
+anti-windup but no saturation-duration trip, and rigid cancellation uses its
+separate stopping timeout. Settling timers similarly require uninterrupted valid
 observations, with the documented large-period reset rule.
 
 The controller writes one six-joint effort command per successful update.
