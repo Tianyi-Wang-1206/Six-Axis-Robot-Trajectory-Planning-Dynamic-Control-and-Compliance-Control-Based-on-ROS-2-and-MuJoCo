@@ -1,0 +1,50 @@
+# Build environment for the Six-Axis Robot Simulator AppImage.
+#
+# Used by build_appimage.sh. The build context holds only the package.xml files of the shipped
+# packages, so this dependency layer is rebuilt only when dependencies change.
+ARG ROS_IMAGE=docker.io/library/ros:jazzy-ros-base-noble
+FROM ${ROS_IMAGE}
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Build and runtime dependencies of the shipped packages (the test package is not part of the context).
+# The resolved runtime (exec) dependencies are recorded for stage.py, which bundles their closure.
+COPY deps/ /tmp/ws_deps/
+RUN apt-get update \
+ && rosdep update --rosdistro jazzy \
+ && rosdep install --rosdistro jazzy --from-paths /tmp/ws_deps --ignore-src -y \
+      --dependency-types build --dependency-types buildtool \
+      --dependency-types build_export --dependency-types buildtool_export \
+      --dependency-types exec \
+ && rosdep keys --rosdistro jazzy --from-paths /tmp/ws_deps --ignore-src --dependency-types exec \
+      | sort -u | xargs rosdep resolve --rosdistro jazzy \
+      | grep -v '^#' | tr ' ' '\n' | sed '/^$/d' | sort -u > /opt/runtime_apt_roots.txt \
+ && apt-get install -y --no-install-recommends \
+      binutils curl desktop-file-utils file librsvg2-bin patchelf \
+      ros-jazzy-rmw-fastrtps-cpp ros-jazzy-ros2launch \
+      libxcursor1 libxi6 libxinerama1 libxrandr2 libxxf86vm1 \
+ && rm -rf /var/lib/apt/lists/* /tmp/ws_deps
+
+# Pinned AppImage tooling; the hashes match the GitHub release digests.
+ARG APPIMAGETOOL_VERSION=1.9.1
+ARG APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+ARG RUNTIME_VERSION=20251108
+ARG RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+RUN mkdir -p /opt/appimage && cd /opt/appimage \
+ && curl -fsSL -o appimagetool.AppImage \
+      "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
+ && echo "${APPIMAGETOOL_SHA256}  appimagetool.AppImage" | sha256sum -c - \
+ && curl -fsSL -o runtime-x86_64 \
+      "https://github.com/AppImage/type2-runtime/releases/download/${RUNTIME_VERSION}/runtime-x86_64" \
+ && echo "${RUNTIME_SHA256}  runtime-x86_64" | sha256sum -c - \
+ && chmod +x appimagetool.AppImage \
+ && ./appimagetool.AppImage --appimage-extract >/dev/null \
+ && mv squashfs-root appimagetool \
+ && rm appimagetool.AppImage \
+ && echo "appimagetool ${APPIMAGETOOL_VERSION}, type2-runtime ${RUNTIME_VERSION}" > /opt/appimage/VERSIONS
+ENV APPIMAGETOOL=/opt/appimage/appimagetool/AppRun \
+    APPIMAGE_RUNTIME=/opt/appimage/runtime-x86_64
+
+RUN mkdir -m 1777 /work
+WORKDIR /work

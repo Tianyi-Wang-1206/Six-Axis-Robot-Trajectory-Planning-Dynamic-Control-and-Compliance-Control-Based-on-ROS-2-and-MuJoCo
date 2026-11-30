@@ -1,0 +1,61 @@
+#!/bin/sh
+# Entry point of the Six-Axis Robot Simulator AppImage.
+#
+# Checks the host, isolates the bundled ROS 2 / Python / Qt runtime from any ROS or Python
+# installation on the host, then starts the launcher window or a command-line action
+# (see "--help").
+set -eu
+
+if [ -z "${APPDIR:-}" ]; then
+  APPDIR="$(dirname "$(readlink -f "$0")")"
+fi
+export APPDIR
+
+die() {
+  printf 'Six-Axis Robot Simulator: %s\n' "$*" >&2
+  exit 1
+}
+
+arch="$(uname -m)"
+[ "$arch" = x86_64 ] || die "this AppImage requires an x86-64 CPU (found $arch)."
+glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+glibc="${glibc#glibc }"
+case "$glibc" in
+  [0-9]*.[0-9]*) ;;
+  *) die "a glibc-based Linux distribution is required." ;;
+esac
+glibc_major="${glibc%%.*}"
+glibc_minor="${glibc#*.}"
+glibc_minor="${glibc_minor%%.*}"
+if [ "$glibc_major" -lt 2 ] || { [ "$glibc_major" -eq 2 ] && [ "$glibc_minor" -lt 39 ]; }; then
+  die "glibc $glibc is too old; glibc 2.39 or newer is required (Ubuntu 24.04, Debian 13, Fedora 40 or later)."
+fi
+
+# Variables the bundle overrides. Their host values are kept as ROBOT_SIM_HOST_<name> so that
+# host programs (for example xdg-open) can be started with the original environment.
+for var in LD_LIBRARY_PATH PATH PYTHONPATH PYTHONHOME PYTHONNOUSERSITE PYTHONDONTWRITEBYTECODE \
+           PYTHONSTARTUP PYTHONUSERBASE AMENT_PREFIX_PATH CMAKE_PREFIX_PATH COLCON_PREFIX_PATH \
+           ROS_DISTRO ROS_VERSION ROS_PYTHON_VERSION ROS_PACKAGE_PATH RMW_IMPLEMENTATION \
+           QT_PLUGIN_PATH QT_QPA_PLATFORM QT_QPA_PLATFORM_PLUGIN_PATH QML2_IMPORT_PATH; do
+  eval "if [ \"\${$var+set}\" = set ]; then ROBOT_SIM_HOST_$var=\"\$$var\"; export ROBOT_SIM_HOST_$var; fi"
+  unset "$var"
+done
+
+# shellcheck source=/dev/null
+. "$APPDIR/usr/share/six-axis-robot-sim/environment.sh"
+
+export PYTHONHOME="$APPDIR/usr"
+export PYTHONNOUSERSITE=1
+export PYTHONDONTWRITEBYTECODE=1
+export QT_PLUGIN_PATH="$APPDIR/usr/lib/x86_64-linux-gnu/qt5/plugins"
+# Only the X11 (xcb) platform plugin is bundled; Wayland sessions use it through XWayland,
+# like the GLFW-based MuJoCo viewer.
+case "${ROBOT_SIM_HOST_QT_QPA_PLATFORM:-}" in
+  xcb|offscreen|minimal) export QT_QPA_PLATFORM="$ROBOT_SIM_HOST_QT_QPA_PLATFORM" ;;
+  *) export QT_QPA_PLATFORM=xcb ;;
+esac
+export ROS_DISTRO=jazzy ROS_VERSION=2 ROS_PYTHON_VERSION=3
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
+
+exec "$APPDIR/usr/bin/python3" -P -m six_axis_robot_sim "$@"

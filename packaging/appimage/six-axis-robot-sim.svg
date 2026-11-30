@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2471a3"/>
+      <stop offset="1" stop-color="#154360"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#bg)"/>
+  <!-- Ground and base -->
+  <rect x="44" y="196" width="168" height="6" rx="3" fill="#ffffff" opacity="0.25"/>
+  <path d="M64 196 L72 172 H120 L128 196 Z" fill="#eaf2f8"/>
+  <!-- Links -->
+  <g fill="none" stroke="#eaf2f8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M96 172 V124" stroke-width="22"/>
+    <path d="M96 124 L160 84" stroke-width="18"/>
+    <path d="M160 84 L186 116" stroke-width="13"/>
+  </g>
+  <!-- Gripper -->
+  <g fill="none" stroke="#eaf2f8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M176 128 L196 112"/>
+    <path d="M176 128 L178 146"/>
+    <path d="M196 112 L212 120"/>
+  </g>
+  <!-- Joints -->
+  <circle cx="96" cy="124" r="15" fill="#f5b041"/>
+  <circle cx="160" cy="84" r="12" fill="#f5b041"/>
+  <circle cx="186" cy="116" r="8" fill="#f5b041"/>
+</svg>

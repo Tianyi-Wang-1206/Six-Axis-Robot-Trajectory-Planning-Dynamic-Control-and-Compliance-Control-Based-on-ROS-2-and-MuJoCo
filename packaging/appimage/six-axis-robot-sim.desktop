@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Six-Axis Robot Simulator
+GenericName=Robot Arm Simulator
+Comment=Six-axis manipulator simulation with trajectory programming and compliance control
+Exec=six-axis-robot-sim
+Icon=six-axis-robot-sim
+Terminal=false
+Categories=Science;Robotics;
+Keywords=robot;robotics;ROS;MuJoCo;simulation;trajectory;
+StartupWMClass=six-axis-robot-sim

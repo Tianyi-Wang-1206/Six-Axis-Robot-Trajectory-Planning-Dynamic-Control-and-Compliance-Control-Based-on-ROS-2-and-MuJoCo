@@ -18,6 +18,10 @@
 
 This README is quite long; if you would like a quick overview of the project, please watch the [video](demo/demo_main.mp4). The demo video is also available on [YouTube](https://www.youtube.com/watch?v=bM5ZBoYWGcU) and [Bilibili](https://www.bilibili.com/video/BV1RZ1tzKEix/?vd_source=87d8b432e2f220e16a71413be4d9bcbf)
 
+**Try it without building anything:** the [pre-built AppImage][latest-release] packs ROS 2, MuJoCo, the controllers, and both graphical interfaces into a single file. On any x86-64 Linux desktop with glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+), make it executable and double-click it. You don't need to install ROS, set up a workspace, or compile anything. See [Method 2](#method-2-run-the-pre-built-appimage) of the reproduction guide.
+
+[latest-release]: https://github.com/Tianyi-Wang-1206/Six-Axis-Robot-Trajectory-Planning-Dynamic-Control-and-Compliance-Control-Based-on-ROS-2-and-MuJoCo/releases/latest
+
 If you would like a deeper understanding of the algorithm and architecture design for this project, please refer to the [technical documentation](docs/six_axis_robot_technical_document.pdf).
 
 This repository is a personal, end-to-end robotics simulation and control software stack for a six-axis robotic manipulator built on **ROS 2 Jazzy** and **MuJoCo 3.9.0**. The architecture splits cleanly into two specialized high-level applications that share a common real-time simulation backend, inter-process communication protocol, kinematics/collision library, and low-level dynamic controller: a **Debugging Version** tailored for single-move motion verification, interactive encoder-based compliance/drag teaching, payload testing, gripper operation, and automated friction identification; and a **Studio Version** featuring a custom robotic motion **Domain-Specific Language (DSL)**, a five-stage offline trajectory compiler, and a PyQt5 **Trajectory Programming IDE** with real-time execution monitoring, live pausing/resuming, and diagnostic reporting. The six-axis arm motion and compliance controller assumes no joint torque sensors and uses joint encoder measurements and rigid-body models without simulator contact-force feedback. The simulated gripper is separate: its grasp estimator reads MuJoCo contact forces, and its drive uses MuJoCo bias-force feedforward.
@@ -63,6 +67,9 @@ To be completely transparent about the engineering boundaries of this repository
    * [Debugging HMI: Basic Motion, Grasping, and Automated Friction Identification](#5-debugging-hmi-basic-motion-grasping-and-automated-friction-identification)
    * [Shadow Robot Visualization](#6-shadow-robot-visualization)
 6. [Reproduction Guide](#reproduction-guide)
+   * [Method 1: Build from Source in the ROS 2 Workspace](#method-1-build-from-source-in-the-ros-2-workspace)
+   * [Method 2: Run the Pre-Built AppImage](#method-2-run-the-pre-built-appimage)
+   * [Method 3: Build the AppImage Yourself](#method-3-build-the-appimage-yourself)
 7. [Running the Tests](#running-the-tests)
 8. [Keywords](#keywords)
 9. [Future Work](#future-work)
@@ -387,13 +394,25 @@ The native MuJoCo viewer supports a toggleable translucent cyan **shadow robot**
 
 ## Reproduction Guide
 
-### Environment & Bundled MuJoCo
+There are three ways to run the project. Pick the one that matches what you want to do:
+
+| Method | Best for | What you need |
+| :--- | :--- | :--- |
+| [1. Build from source in the ROS 2 workspace](#method-1-build-from-source-in-the-ros-2-workspace) | Reading or modifying the code, and running the test suite | Ubuntu 24.04 with ROS 2 Jazzy |
+| [2. Run the pre-built AppImage](#method-2-run-the-pre-built-appimage) | Trying the simulator quickly, with nothing to install | An x86-64 Linux desktop with glibc 2.39 or newer |
+| [3. Build the AppImage yourself](#method-3-build-the-appimage-yourself) | Packaging your own modified version as a single file | Podman or Docker |
+
+All three run the same software: the Debugging Version and the Studio Version on top of the same simulation, controller, and native MuJoCo viewer.
+
+### Method 1: Build from Source in the ROS 2 Workspace
+
+#### Environment & Bundled MuJoCo
 
 * **Target platform:** Ubuntu 24.04 on Linux **x86-64**, ROS 2 Jazzy, C++17, Python 3.12, and an OpenGL-capable graphical desktop for the viewer and HMIs. The bundled MuJoCo shared library is an x86-64 binary; other architectures require a matching MuJoCo build and are not covered by this reproduction guide.
-* **No container image provided:** Because this repository is relatively large, I do not distribute a prebuilt container image. However, if you prefer not to modify your host system environment, I encourage running the project inside **Distrobox** or **Docker**. Please note that GPU/OpenGL forwarding, X11/Wayland display access, or `SCHED_FIFO` thread-priority permissions may introduce compatibility issues depending on your host configuration.
+* **Keeping your system unchanged:** If you just want to run the simulator, use the [pre-built AppImage](#method-2-run-the-pre-built-appimage). If you want to develop in an isolated environment instead, I encourage building the workspace inside **Distrobox** or **Docker**. Please note that GPU/OpenGL forwarding, X11/Wayland display access, or `SCHED_FIFO` thread-priority permissions may introduce compatibility issues depending on your host configuration.
 * **Bundled MuJoCo 3.9.0:** The `mujoco-3.9.0/` directory provides the headers and library used by this workspace. The build and verification instructions below target this version; compatibility with other versions is not established by these tests.
 
-### 1. Configure ROS 2 and MuJoCo Environment Variables
+#### 1. Configure ROS 2 and MuJoCo Environment Variables
 
 Run all commands below from the repository root so that CMake and the dynamic linker can locate the MuJoCo engine:
 
@@ -403,7 +422,7 @@ export MUJOCO_DIR="$PWD/mujoco-3.9.0"
 export LD_LIBRARY_PATH="$MUJOCO_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-### 2. Install Dependencies via `rosdep`
+#### 2. Install Dependencies via `rosdep`
 
 ```bash
 # If rosdep has never been initialized on your machine, run once:
@@ -412,7 +431,7 @@ rosdep update
 rosdep install --from-paths src --ignore-src -r -y
 ```
 
-### 3. Clean Build
+#### 3. Clean Build
 
 Always remove `build/`, `install/`, and `log/` before rebuilding the ROS 2 workspace to prevent stale cache issues:
 
@@ -422,7 +441,7 @@ colcon build --symlink-install
 source install/setup.bash
 ```
 
-### 4. Launch the Simulation Stack
+#### 4. Launch the Simulation Stack
 
 Choose either the **Debugging Version** or the **Studio Version** (do not launch both simultaneously, as they share the same hardware/controller stack):
 
@@ -446,9 +465,44 @@ The Debugging bringup currently starts its PyQt5 HMI unconditionally and has no 
 
 In the native MuJoCo viewer, double-click a link to select it, hold `Ctrl + right drag` to apply a spring force or `Ctrl + left drag` for torque, press `S` to toggle the shadow robot, `Home` to reset the camera, and `H` to toggle the on-screen help overlay.
 
+### Method 2: Run the Pre-Built AppImage
+
+The AppImage is published on the project's [Releases page][latest-release]. This single file (about 113 MB) contains everything the simulator needs: ROS 2 Jazzy, MuJoCo 3.9.0, Python 3.12 with PyQt5, NumPy, SciPy, Pinocchio, and Coal, plus the controllers, planners, and both graphical interfaces. You don't need to install or build anything.
+
+**Requirements:** an x86-64 Linux desktop with glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+, or a current Arch Linux), a working OpenGL driver, and an X11 or Wayland session (Wayland sessions run it through XWayland). The AppImage has been tested on Ubuntu 24.04.
+
+1. Download `Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage` from the [latest release][latest-release]. The release also lists its SHA-256 checksum.
+2. Make it executable once: in your file manager, open **Properties** and enable **Executable as Program**, or run `chmod +x Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage`.
+3. Double-click it. A launcher window opens. Choose **Studio** or **Debugging**, and optionally switch the 3D viewer, the shadow robot, or cast shadows on or off.
+
+Only one version runs at a time. Closing the Studio IDE or the Debugging HMI shuts the whole simulation down, and you can then start the other version from the launcher. The windows scale automatically to your screen, and the native MuJoCo viewer works as described in Method 1.
+
+You can also run it from a terminal:
+
+```bash
+./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage                # launcher window
+./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage studio         # start the Studio Version directly
+./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage debug          # start the Debugging Version directly
+./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage --selftest     # check that this computer can run it
+./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage --help         # all options
+```
+
+If it doesn't start, run `--selftest` from a terminal to see what is missing. On systems without FUSE, add `--appimage-extract-and-run`. Logs are written to `~/.ros/log`.
+
+### Method 3: Build the AppImage Yourself
+
+If you have modified the code, you can package your own version as a single AppImage. The build runs entirely inside a container, so you only need **Podman** or **Docker**, about 6 GB of free disk space, and network access for the first build. Your workspace's `build/`, `install/`, and `log/` directories are not touched.
+
+```bash
+packaging/appimage/build_appimage.sh    # -> dist/Six-Axis-Robot-Sim-<version>-x86_64.AppImage
+packaging/appimage/smoke_test.sh        # optional: verify it in clean Ubuntu 24.04 containers
+```
+
+The version number comes from [`packaging/appimage/VERSION`](packaging/appimage/VERSION). For build options, what the AppImage contains, and how it is verified, see [`packaging/appimage/README.md`](packaging/appimage/README.md).
+
 ## Running the Tests
 
-Use the unified runner, [run_all_tests.sh](src/lite6_tests/scripts/run_all_tests.sh), from the repository root after installing dependencies. It configures ROS 2 and MuJoCo, sources the selected install tree, runs the selected tiers, summarizes individual test cases, and checks for leaked backend processes and test shared-memory segments.
+Use the unified runner, [run_all_tests.sh](src/lite6_tests/scripts/run_all_tests.sh), from the repository root after installing dependencies as in [Method 1](#method-1-build-from-source-in-the-ros-2-workspace) (the tests run against the source workspace, not the AppImage). It configures ROS 2 and MuJoCo, sources the selected install tree, runs the selected tiers, summarizes individual test cases, and checks for leaked backend processes and test shared-memory segments.
 
 For a clean build followed by the complete regression suite:
 
@@ -530,6 +584,8 @@ The original code, documentation, and project-specific configuration authored fo
 | Lite6 model and mesh resources originating from MuJoCo Menagerie, including derived model assets in `lite6_description` | The bundled [BSD-3-Clause notice](src/lite6_description/mujoco/MENAGERIE_LICENSE) credits UFACTORY Inc.; retain that notice for these resources. The MIT declaration for project-authored code does not replace this asset license. |
 
 External dependencies installed separately, including ROS 2, ros2_control, Pinocchio, Coal, Eigen, GLFW, PyQt5, NumPy, SciPy, yaml-cpp, and PyYAML, remain under their respective upstream licenses. The repository MIT license does not relicense those dependencies.
+
+The pre-built AppImage published on the [Releases page][latest-release] bundles these dependencies, together with the Python 3.12 runtime, Qt 5, and the other libraries they need, each under its own license; notably, PyQt5 is licensed under the GNU GPL v3. Their license texts and a complete list of bundled packages with versions are included in the AppImage under `usr/share/licenses/` (see `THIRD_PARTY_NOTICES.txt`; extract them with `--appimage-extract`).
 
 ## Acknowledgements
 

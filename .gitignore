@@ -4,6 +4,9 @@ install/
 log/
 .vscode/
 
+# AppImage build output (packaging/appimage/build_appimage.sh)
+dist/
+
 # Python caches
 __pycache__/
 .pytest_cache/
