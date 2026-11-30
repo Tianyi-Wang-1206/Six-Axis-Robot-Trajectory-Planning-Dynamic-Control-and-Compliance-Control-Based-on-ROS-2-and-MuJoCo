@@ -7,7 +7,9 @@
 #include "lite6_interfaces/shm_registers.hpp"
 #include "lite6_interfaces/srv/controller_command.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -409,20 +411,35 @@ TEST(InterfacesIpcTest, SeqLockEdgeCasesAndConcurrentMultiReaderZeroTear)
   }
 
   // B) Barrier-synchronized 4-reader zero-tear torture test.
+  //
+  // A SeqLock favors its writer: read() retries while a write is in flight and gives up after
+  // max_retries, so a writer that never pauses can starve the readers for its whole run. How many
+  // reads complete during an unthrottled burst therefore depends on core placement, clock
+  // frequency and scheduling, not on the register, and is recorded rather than asserted. The
+  // writer instead pauses after every burst until each reader has validated the burst's final
+  // snapshot: the readers still race the writer throughout every burst, yet each of them validates
+  // at least kBursts snapshots on any machine, so the zero-tear and monotonicity checks can never
+  // pass vacuously.
   ShmSeqRegister<MultiWordPod> reg;
   constexpr uint64_t kIterations = 120000;
+  constexpr uint64_t kBurstWrites = 1000;
+  static_assert(kIterations % kBurstWrites == 0, "the final write must end a burst");
+  constexpr uint64_t kBursts = kIterations / kBurstWrites;
   constexpr int kReaders = 4;
   std::atomic<int> ready_readers{0};
   std::atomic<bool> start{false};
   std::atomic<bool> done{false};
+  std::atomic<bool> rendezvous_timed_out{false};
   std::atomic<uint64_t> torn_reads{0};
-  std::atomic<uint64_t> total_reads{0};
+  std::atomic<uint64_t> mid_burst_reads{0};
   std::atomic<uint64_t> non_strict_monotonic_reads{0};
+  std::array<std::atomic<uint64_t>, kReaders> burst_end_reads{};
+  std::array<std::atomic<uint64_t>, kReaders> last_validated_seq{};
 
   std::vector<std::thread> readers;
   readers.reserve(kReaders);
   for (int r = 0; r < kReaders; ++r) {
-    readers.emplace_back([&]() {
+    readers.emplace_back([&, r]() {
       ready_readers.fetch_add(1, std::memory_order_release);
       while (!start.load(std::memory_order_acquire)) {
         cpu_relax();
@@ -433,7 +450,6 @@ TEST(InterfacesIpcTest, SeqLockEdgeCasesAndConcurrentMultiReaderZeroTear)
         MultiWordPod pod{};
         uint64_t seq = last_seq;
         if (reg.read_if_updated(pod, seq)) {
-          total_reads.fetch_add(1, std::memory_order_relaxed);
           const uint64_t base = pod.words[0] >> 8;
           if (base <= last_iter) {
             non_strict_monotonic_reads.fetch_add(1, std::memory_order_relaxed);
@@ -447,6 +463,12 @@ TEST(InterfacesIpcTest, SeqLockEdgeCasesAndConcurrentMultiReaderZeroTear)
               break;
             }
           }
+          if (base % kBurstWrites == 0) {
+            burst_end_reads[r].fetch_add(1, std::memory_order_relaxed);
+          } else {
+            mid_burst_reads.fetch_add(1, std::memory_order_relaxed);
+          }
+          last_validated_seq[r].store(seq, std::memory_order_release);
         }
       }
     });
@@ -458,12 +480,34 @@ TEST(InterfacesIpcTest, SeqLockEdgeCasesAndConcurrentMultiReaderZeroTear)
   start.store(true, std::memory_order_release);
 
   std::thread writer([&]() {
+    // Generous failure-path guard so a broken register fails this test instead of hanging the
+    // whole binary until the CTest timeout; with a correct register each rendezvous completes as
+    // soon as the readers get CPU time.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto all_readers_validated = [&](uint64_t committed_seq) {
+      for (const auto & validated : last_validated_seq) {
+        while (validated.load(std::memory_order_acquire) < committed_seq) {
+          if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+          }
+          std::this_thread::yield();
+        }
+      }
+      return true;
+    };
     for (uint64_t iter = 1; iter <= kIterations; ++iter) {
       MultiWordPod pod;
       for (size_t w = 0; w < 8; ++w) {
         pod.words[w] = (iter << 8) ^ (w * 0x9E3779B97F4A7C15ULL);
       }
       reg.write(pod);
+      // Rendezvous: hold the next burst until every reader has validated this committed snapshot.
+      if (iter % kBurstWrites == 0 &&
+          !all_readers_validated(reg.seq.load(std::memory_order_relaxed)))
+      {
+        rendezvous_timed_out.store(true, std::memory_order_relaxed);
+        break;
+      }
     }
     done.store(true, std::memory_order_release);
   });
@@ -473,9 +517,15 @@ TEST(InterfacesIpcTest, SeqLockEdgeCasesAndConcurrentMultiReaderZeroTear)
     t.join();
   }
 
+  RecordProperty("mid_burst_reads", std::to_string(mid_burst_reads.load()));
+  ASSERT_FALSE(rendezvous_timed_out.load()) << "a reader never validated a committed snapshot";
   EXPECT_EQ(torn_reads.load(), 0ULL);
   EXPECT_EQ(non_strict_monotonic_reads.load(), 0ULL);
-  EXPECT_GT(total_reads.load(), 100ULL);
+  // With the writer paused, a burst's final snapshot is the only one a reader can validate, and
+  // strict monotonicity forbids validating it twice: each reader sees each burst end exactly once.
+  for (int r = 0; r < kReaders; ++r) {
+    EXPECT_EQ(burst_end_reads[r].load(), kBursts) << "reader " << r;
+  }
 
   // Final value must match exact last iteration.
   MultiWordPod final_pod{};
@@ -616,6 +666,12 @@ TEST(InterfacesIpcTest, HardwareSpscQueuePopDueAndTripleBufferStress)
   }
 
   // B) LatestSnapshot: initial default read, barrier-synchronized stress, final value & clean re-read.
+  //
+  // read() is wait-free, but nothing guarantees that the consumer is scheduled while an
+  // unthrottled producer runs (on a loaded or single-core host it may not read at all), so the
+  // number of reads is recorded rather than asserted. As in the SeqLock stress above, the producer
+  // pauses after every burst until the consumer has read the burst's final snapshot, which
+  // guarantees kBursts distinct validated snapshots on any machine.
   LatestSnapshot<MultiWordPod> snap;
   {
     const MultiWordPod init = snap.read();
@@ -624,10 +680,16 @@ TEST(InterfacesIpcTest, HardwareSpscQueuePopDueAndTripleBufferStress)
     }
   }
   constexpr uint64_t kPubCount = 150000;
+  constexpr uint64_t kBurstPubs = 1000;
+  static_assert(kPubCount % kBurstPubs == 0, "the final publish must end a burst");
+  constexpr uint64_t kBursts = kPubCount / kBurstPubs;
   std::atomic<bool> consumer_ready{false};
   std::atomic<bool> stop{false};
+  std::atomic<bool> rendezvous_timed_out{false};
   std::atomic<uint64_t> torn{0};
   std::atomic<uint64_t> reads{0};
+  std::atomic<uint64_t> burst_end_reads{0};
+  std::atomic<uint64_t> latest_read{0};
 
   std::thread consumer([&]() {
     consumer_ready.store(true, std::memory_order_release);
@@ -640,6 +702,9 @@ TEST(InterfacesIpcTest, HardwareSpscQueuePopDueAndTripleBufferStress)
         if (k < prev) {
           torn.fetch_add(1, std::memory_order_relaxed);
         }
+        if (k != prev && k % kBurstPubs == 0) {
+          burst_end_reads.fetch_add(1, std::memory_order_relaxed);
+        }
         prev = k;
         for (size_t w = 0; w < 8; ++w) {
           if (p.words[w] != k * 17ULL + w) {
@@ -647,6 +712,7 @@ TEST(InterfacesIpcTest, HardwareSpscQueuePopDueAndTripleBufferStress)
             break;
           }
         }
+        latest_read.store(k, std::memory_order_release);
       }
     }
   });
@@ -654,19 +720,38 @@ TEST(InterfacesIpcTest, HardwareSpscQueuePopDueAndTripleBufferStress)
     std::this_thread::yield();
   }
   std::thread producer([&]() {
+    // Failure-path guard, as in the SeqLock stress above.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto consumer_has_read = [&](uint64_t k) {
+      while (latest_read.load(std::memory_order_acquire) < k) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          return false;
+        }
+        std::this_thread::yield();
+      }
+      return true;
+    };
     for (uint64_t k = 1; k <= kPubCount; ++k) {
       MultiWordPod p;
       for (size_t w = 0; w < 8; ++w) {
         p.words[w] = k * 17ULL + w;
       }
       snap.publish(p);
+      // Rendezvous: hold the next burst until the consumer has read this snapshot.
+      if (k % kBurstPubs == 0 && !consumer_has_read(k)) {
+        rendezvous_timed_out.store(true, std::memory_order_relaxed);
+        break;
+      }
     }
     stop.store(true, std::memory_order_release);
   });
   producer.join();
   consumer.join();
+  RecordProperty("consumer_reads", std::to_string(reads.load()));
+  ASSERT_FALSE(rendezvous_timed_out.load()) << "the consumer never read a published snapshot";
   EXPECT_EQ(torn.load(), 0ULL);
-  EXPECT_GT(reads.load(), 100ULL);
+  // With the producer paused, a burst's final snapshot is the only new one the consumer can read.
+  EXPECT_EQ(burst_end_reads.load(), kBursts);
 
   // Exact final value check and clean (kDirty == 0) repeated read.
   const MultiWordPod last1 = snap.read();
