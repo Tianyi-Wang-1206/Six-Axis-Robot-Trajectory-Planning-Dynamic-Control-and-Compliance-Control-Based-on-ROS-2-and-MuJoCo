@@ -496,7 +496,7 @@ Each invocation writes to `test_artifacts/<UTC-run-id>_<pid>/`, or to `LITE6_TES
 ./src/lite6_tests/scripts/run_all_tests.sh --help
 ```
 
-Coverage and sanitizer builds use private trees under `test_artifacts/.coverage_workspace` and `test_artifacts/.sanitizer_workspace`. Coverage produces C++ gcov and, when the unit tier is selected, Python coverage reports. Sanitizer mode runs C++ GTests only; it skips Python and live tiers because the external ROS controller host is not instrumented. Repeated runs report cases that both pass and fail as `FLAKY`.
+Coverage and sanitizer builds use private trees under `test_artifacts/.coverage_workspace` and `test_artifacts/.sanitizer_workspace`. Coverage produces C++ gcov and, when the unit tier is selected, Python coverage reports. Sanitizer mode runs C++ GTests only and skips Python tests. It also skips the live tier because the external ROS controller host is not instrumented. Repeated runs report cases that both pass and fail as `FLAKY`.
 
 The controller audit checks heap allocations and measures control-thread CPU time separately from wall time. Its default CPU budget is `1000` microseconds per audited update; `LITE6_TEST_UPDATE_CPU_BUDGET_US` overrides it, and instrumented runs default to `20000`. These are empirical checks of exercised paths, not hard-real-time certification. `LITE6_BUILD_JOBS` optionally selects parallel colcon workers; the runner defaults to sequential package builds.
 

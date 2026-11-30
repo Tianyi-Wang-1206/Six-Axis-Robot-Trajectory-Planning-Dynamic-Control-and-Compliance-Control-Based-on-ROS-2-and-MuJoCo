@@ -14,6 +14,7 @@
 \usepackage{pdflscape}
 \usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
 \usepackage{listings}
+\usepackage{textcomp}
 \graphicspath{{docs/figures/}{figures/}}
 \usepackage{xurl}
 \usepackage[colorlinks=true,linkcolor=blue!45!black,citecolor=blue!45!black,urlcolor=blue!45!black]{hyperref}
@@ -37,7 +38,7 @@
 \newcommand{\source}[1]{\par\smallskip\noindent\begin{minipage}{\linewidth}\raggedright\textit{Implementation:} #1\end{minipage}\par\smallskip}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
-\lstset{basicstyle=\small\ttfamily,breaklines=true,frame=single,columns=fullflexible,keepspaces=true}
+\lstset{basicstyle=\small\ttfamily,breaklines=true,frame=single,columns=fullflexible,keepspaces=true,upquote=true}
 
 
 % Signal-flow notation shared by the controller diagrams.
@@ -64,7 +65,7 @@
 \title{\textbf{Six-axis robot simulation}\\[5mm]
 Models, Kinematics, Trajectory Planning,\\Control, Identification, and Supervisory Architecture}
 \author{Technical description}
-\date{28 November 2026}
+\date{30 November 2026}
 
 \begin{document}
 \maketitle
@@ -79,7 +80,9 @@ Particular attention is given to third-order planning, computed-torque control,
 compliance, and the timing and ownership rules needed to connect them.
 The scope covers system design and operating principles, including the distinctions
 between mathematical guarantees, finite numerical checks, heuristic optimization,
-and physical-model assumptions.
+and physical-model assumptions. The implementation described here targets ROS~2
+Jazzy and MuJoCo~3.9.0; the verification section records the current test structure
+and the commands for producing reproducible evidence.
 \end{abstract}
 \tableofcontents
 \clearpage
@@ -130,7 +133,7 @@ application, rotational errors, and classical Cartesian acceleration.
 
 \section{Physical and control models}
 \label{sec:model}
-\source{\sourcepath{description/urdf/robot.urdf}{lite6_description/urdf/lite6.urdf}, \sourcepath{robot_arm.urdf}{lite6_arm.urdf};
+\source{\sourcepath{description/urdf/robot.urdf}{lite6_description/urdf/lite6.urdf}, \sourcepath{robot_arm.urdf}{lite6_description/urdf/lite6_arm.urdf};
 \sourcepath{description/mujoco/robot.xml}{lite6_description/mujoco/lite6.xml}, \code{scene.xml};
 \sourcepath{hardware/include/hardware/lugre_friction.hpp}{lite6_hardware/include/lite6_hardware/lugre_friction.hpp}; controller \code{update_payload_model}.}
 
@@ -321,10 +324,20 @@ travel times out after 8~s. STOP removes motor drive and does not lock the finge
 The arm ESTOP state does not automatically disable the gripper drive. This permits
 continued holding during an arm stop, while actual retention remains contact limited.
 
+The ROS \code{GripperCommand} response acknowledges admission, not physical
+completion. Clients correlate its sequence with \code{GripperState}. A finite
+\code{max_force_override} at or below zero selects the configured default;
+a positive override must satisfy the drive's minimum and configured maximum.
+OPEN/CLOSE use a bounded SPSC queue; STOP has a separate latest-command register
+and remains available when that queue is full. A queued motion command older
+than 250~ms when applied by physics enters FAULT with motor drive off. Its detail
+explicitly identifies command expiry, separately from the 8~s travel timeout.
+The recorded fault cause is cleared when the drive leaves FAULT.
+
 \section{Kinematics and geometric validity}
 \label{sec:kinematics}
 \source{\sourcepath{kinematics/src/kinematics_engine.cpp}{lite6_kinematics/src/kinematics_engine.cpp};
-\code{kinematic_limits.yaml}, \code{ik_config.yaml}, and \sourcepath{robot.srdf}{lite6.srdf}.}
+\code{kinematic_limits.yaml}, \code{ik_config.yaml}, and \sourcepath{robot.srdf}{lite6_kinematics/config/lite6.srdf}.}
 
 \subsection{Forward kinematics and analytical inverse branches}
 Pinocchio evaluates the URDF transform chain
@@ -548,6 +561,13 @@ and statements, and bounded diagnostic output. The compiler caps a program at
 512 blocks and 180,000 sampled trajectory points. These are admission/resource
 limits, not a statement that every input below them can be planned successfully.
 
+Diagnostics follow the first failing parsing/validation step. For example,
+\code{wrench_ff=[0,0,1]} is rejected as \code{ERR_SYNTAX} at the lexical/syntax
+stage: the fixed six-vector parser encounters a closing bracket while expecting
+the next separator. A complete six-vector with an excessive force or torque
+component instead reaches the semantic \code{ERR_IMPEDANCE_GAIN} check. The
+diagnostic regression table checks the error code, stage, location, and message.
+
 \subsection{Rest-to-rest S-curves and phase synchronization}
 \label{sec:scurve}
 A scalar S-curve uses seven possible jerk phases
@@ -740,10 +760,40 @@ classifies intervals between critical durations, and multi-axis synchronization
 skips the union of the axes' blocked intervals before solving all axes at a common
 duration. Exact duration, minimum duration, discrete timing, independent timing,
 and phase synchronization are exposed by the native API. Production joint PVA
-planning primarily uses synchronized position control on a 1~ms grid. The phase
-route requires compatible collinear endpoint derivatives; otherwise the solver
-continues with time synchronization. The velocity API specifies terminal velocity
-and acceleration, not a target position.
+planning primarily uses synchronized position control on a 1~ms grid. The velocity
+API specifies terminal velocity and acceleration, not a target position.
+
+\paragraph{Duration and synchronization contract.}
+Every successful \code{solve_multidof} result obeys \code{max_duration}, any
+\code{minimum_duration}, and any \code{exact_duration}, within the implementation's
+floating-point tolerances. TIME synchronizes all axes. NONE preserves independent
+axis durations, but each axis still obeys the minimum, maximum, and grid constraints;
+an exact duration applies to every axis. The reported overall duration is the
+longest axis duration. DISCRETE requires a finite positive \code{dt_step} and at
+least one whole tick, including stationary motion; an off-grid exact duration is
+rejected. This native API rule differs from DSL waypoint durations, which the
+compiler rounds to the nearest 1~ms before calling the solver. Invalid duration
+inputs and inconsistent bounds are rejected; positive infinity is permitted as
+an unbounded maximum.
+
+PHASE attempts a shared normalized profile. In position control this gives a
+straight joint-space path with compatible proportional endpoint velocities and
+accelerations. In velocity control the velocity changes and endpoint
+accelerations must admit one proportional profile. If compatibility or duration
+feasibility fails, the solver attempts TIME synchronization. The returned
+\code{MultiDoFResult::synchronization} records the mode actually used.
+
+\paragraph{Velocity transitions at a specified duration.}
+The duration solver supports nonzero initial and final acceleration. It searches
+an acceleration plateau $a_1$ between the acceleration limits, with full-jerk
+ramps from $a_0$ to $a_1$ and from $a_1$ to $a_f$:
+\begin{align}
+ t_0&=|a_1-a_0|/J, & t_2&=|a_f-a_1|/J, & t_1&=T-t_0-t_2,\\
+ v_f-v_0&=\tfrac12(a_0+a_1)t_0+a_1t_1+\tfrac12(a_1+a_f)t_2.
+\end{align}
+Candidates require $t_1\geq0$, the requested endpoint derivatives, and velocity
+and acceleration bounds throughout the phases. Internal velocity extrema at
+zero-acceleration crossings are checked explicitly.
 
 \paragraph{Position boundaries and braking feasibility.}
 Checking only $q\in[q_{\min},q_{\max}]$ is insufficient: a state near a wall may
@@ -1020,8 +1070,10 @@ when enabled. Its jerk comparison permits the explicit numerical tolerance
 $1.001J_i+10^{-3}$. Collision checks evaluate every 1~ms configuration and subdivide
 an intersample joint step whenever its maximum component exceeds 0.04~rad.
 When requested, this common verifier checks singularity every tenth sample and at
-the endpoint. The explicit Cartesian collocation audit additionally checks
-Cartesian quantities and singularity at every millisecond.
+the endpoint. The explicit Cartesian collocation audit checks Cartesian velocity
+and classical acceleration at every millisecond; its singularity check runs every
+fifth sample and at the endpoint. These finite checks do not certify the continuous
+minimum singular value between samples.
 
 Programmed per-segment scales and Cartesian bounds are enforced within the
 appropriate planning solver and dedicated pause checks; the common final verifier
@@ -1087,8 +1139,32 @@ alignment goals use their cancellation path rather than the rigid splice.
 The splice service identifies the parent action UUID, controller incarnation,
 and switch time; the real-time loop atomically adopts or rejects the pending tail.
 A timeout can leave adoption uncertain. Studio reconciles late responses and the
-actual completion before selecting a resume location; it must not assume that
-the original block finished just because its action returned after a timeout.
+controller's latched finished-goal record before selecting a resume location; it
+must not assume that the original block finished just because its action returned
+after a timeout. The record includes \code{finished_trajectory_id},
+\code{finished_trajectory_on_splice_tail}, and
+\code{finished_trajectory_splice_switch_time}. The RT loop records these when a
+rigid goal reaches a terminal result and retains them for status publication.
+They start empty on activation. The worker correlates the goal UUID and exact
+splice switch time; an unknown service outcome is not a rejection. When a goal
+succeeds before adoption was confirmed, reconciliation waits up to 500~ms for
+explicit evidence. Missing or contradictory evidence faults execution instead
+of guessing from the stopped pose, because a looping path may revisit its final
+pose before completing the block. The finished-goal record identifies tail use;
+the action result still determines success, cancellation, or failure.
+
+\paragraph{Progress through retimed motion.}
+\code{plan_pause_splice} can return the source time reproduced by each tail sample.
+\code{stop_tail_source_time} interpolates this map, so the slower stop tail does
+not advance progress according to its longer elapsed clock.
+\code{BlockProgressMap} maps a resumed remainder's path parameter to the first
+crossing on the base block's timeline, using the running maximum of stored path
+parameters to handle numerical nonmonotonicity. The base is the compiled block,
+or a full replan from the actual start before dispatch. A carried progress floor
+prevents reported block progress from decreasing across Pause/Resume/Step and
+pre-dispatch interruptions. Paused WAIT blocks likewise retain their elapsed
+share. These percentages describe progress on that base timeline, not a revised
+wall-clock completion estimate or an independent measurement of physical path error.
 
 Resume starts from measured rest. It finds a nearby original reference sample in
 a bounded local search, with a forward extension that stops after leaving a close
@@ -1670,6 +1746,13 @@ $\tau_f=\min(0.10,\max(0.02,T_{\mathrm{transition}}/2))$~s and coefficient
 $1-e^{-\Delta t/\tau_f}$. The code caches reference FK/Jacobian results while
 reference PVA inputs relevant to that cache remain unchanged.
 
+The shared transition contract permits $T_{\mathrm{transition}}\in[0,5]$~s;
+the DSL default is 0.3~s. A zero entry-transition duration does not remove the
+gain/wrench filter's 0.02~s lower bound. Feedforward wrench is a six-component
+LOCAL\_WORLD\_ALIGNED TCP vector, with each force component bounded by 30~N in
+magnitude and each torque component by 5~Nm; these are componentwise limits,
+not vector-norm limits.
+
 \paragraph{Contact-aware friction feedforward.}
 For a nonzero desired velocity, define
 \begin{align}
@@ -1834,6 +1917,8 @@ Playback is zero-order hold (ZOH) of the latest due PVA sample, not interpolatio
 inside the controller. The ordinary next-sample path is constant-time; a delayed
 cycle can index directly into a validated uniform grid or use binary search.
 The controller reports the actual first-cycle start timestamp and action UUID.
+It also retains the most recently finished rigid goal's UUID and splice-tail
+state for late-outcome reconciliation (Section~\ref{sec:pause}).
 Elapsed-time playback can skip samples under scheduling delay, which is why
 reference sampling alone does not guarantee physical tracking.
 
@@ -2661,10 +2746,11 @@ trajectory vector in the control update. Action feedback/results are constructed
 by non-RT monitor callbacks. Fixed-size six-/eight-coordinate scratch objects and
 per-cycle dynamics caches reduce repeated work in the law evaluation.
 
-This architecture supports an allocation-conscious update path. It does not
-prove that every library call, failure path, operating-system interaction, or
-future modification meets a hard real-time deadline. The present document makes
-no runtime allocation-count or timing-test claim.
+The controller GTest harness audits exercised update paths for heap allocation
+and records control-thread CPU time separately from wall time
+(Section~\ref{sec:verification}). These measurements complement the ownership
+design; they do not prove that every library call, failure path, operating-system
+interaction, or future modification meets a hard real-time deadline.
 
 \subsection{Planner and GUI concurrency}
 Planning and compilation are computationally expensive and belong outside the
@@ -2688,6 +2774,147 @@ the physics thread's mutable rendering/physics data object. Mouse interaction is
 communicated as a perturbation descriptor and recomputed against the live state
 by the physics owner.
 
+\section{Verification, regression execution, and evidence}
+\label{sec:verification}
+\source{\sourcepath{tests/scripts/run_all_tests.sh}{lite6_tests/scripts/run_all_tests.sh};
+\sourcepath{tests/test}{lite6_tests/test}, \sourcepath{tests/pytest}{lite6_tests/pytest},
+\sourcepath{tests/hil}{lite6_tests/hil}; supervisor GTests in both planner packages.}
+
+The current suite has 14 suite files and 89 collected cases: 62 C++ GoogleTest
+cases, 18 offline Python cases, and nine live closed-loop simulation cases.
+The 18 Python cases come from 17 test functions, because the launch-contract
+function is parametrized over both bringup files. Counts describe inventory,
+not a passing result. CTest dashboard/wrapper records are not extra cases in the
+runner's per-case summary. The historical \code{hil} names remain for command
+compatibility; both controller and plant execute in software.
+
+\small
+\begin{longtable}{P{0.43\linewidth}P{0.07\linewidth}P{0.40\linewidth}}
+\caption{Current test inventory. Paths are relative to \code{src/}; the seven
+shared C++ suites reside in \code{lite6_tests/test/}.}\\
+\toprule Suite & Cases & Principal checks\\
+\midrule\endfirsthead
+\toprule Suite & Cases & Principal checks\\
+\midrule\endhead
+\code{test_interfaces_ipc.cpp} & 6 & Motion contracts, POD ABI, validation fuzzing, concurrent registers/queues, isolated SHM lifecycle.\\
+\code{test_kinematics_collision.cpp} & 4 & FK/IK round trips, invalid inputs, singularities, collision and concurrent workspaces.\\
+\code{test_otg_scurve_pva.cpp} & 9 & S-curves, native OTG bounds, duration/grid/synchronization contracts, joint PVA.\\
+\code{test_geometry_topp_collocation.cpp} & 5 & Blends and derivatives, TOPP, analytical TCP derivatives, Cartesian collocation.\\
+\code{test_dsl_compiler_splice.cpp} & 7 & Parser budgets and diagnostics, compiler APIs, pause/resume geometry, base progress and explicit splice outcomes.\\
+\code{test_hardware_physics_lugre_gripper.cpp} & 8 & LuGre dynamics, physical grasp, gripper admission/queue/STOP/expiry/travel faults and lifecycle.\\
+\code{test_ctc_controller_unit.cpp} & 6 & Torque laws, payload, command/action guards, compliance, splice outcomes, allocation/timing audits.\\
+\code{lite6_planner/test/test_supervisor.cpp} & 10 & Debugging state/command matrix, SysID sessions, watchdogs, acknowledgement reconciliation and recovery.\\
+\code{lite6_studio_planner/test/test_studio_supervisor.cpp} & 7 & Program lifecycle, compile locking, epochs, worker sessions, fault and deadline handling.\\
+\code{lite6_tests/pytest/test_python_contracts_and_sysid.py} & 5 & Contract/ABI parity, teaching records, synthetic SysID, scene/preset consistency.\\
+\code{lite6_tests/pytest/test_hmi_and_config_parity.py} & 6 & Model/configuration parity, headless Qt widgets, permissions and worker freshness.\\
+\code{lite6_tests/pytest/test_launch_and_tooling.py} & 7 & Both launch files, installed resources, result summaries, hygiene and coverage-tool self-checks.\\
+\code{lite6_tests/hil/test_hil_debugging_stack.py} & 5 & Live motion, safety rejection, compliance/teaching, grasp/payload, full SysID.\\
+\code{lite6_tests/hil/test_hil_studio_stack.py} & 4 & Compile diagnostics, physical pick/stack/transport, repeated pause/resume/step/stop, guards and recovery.\\
+\bottomrule
+\end{longtable}
+\normalsize
+
+\subsection{Acceptance checks and their limits}
+The trajectory tests audit programmed scales and sampled joint velocity,
+acceleration and jerk, plus Cartesian velocity and acceleration where applicable.
+Pause/resume checks use ordered comparisons to the original path and an independently
+compiled live reference, rather than merely checking the final pose. They distinguish
+an accepted path-preserving stop from the high-speed cancellation fallback.
+Progress mapping and late splice outcomes also have direct unit coverage, including
+paths that revisit an endpoint. These are finite regression scenarios, not a proof
+for all possible programs or disturbances.
+
+Controller tests compare the rigid law against independently evaluated Pinocchio
+dynamics and verify each positive/negative Cartesian feedforward-wrench axis
+against the corresponding $J\T w$ torque difference. The Linux/glibc allocation
+audit intercepts C and C++ heap allocations on the control thread, includes a
+C/Eigen positive control, and exercises all eight controller modes and active
+trajectory updates. AddressSanitizer builds use sanitizer allocation hooks. Per-test
+GoogleTest XML properties record audited update count, maximum control-thread CPU
+time, and maximum wall time; the runner's environment record stores the selected
+CPU budget. The normal default is
+1000~microseconds per audited update; \code{LITE6_TEST_UPDATE_CPU_BUDGET_US}
+selects a host-specific budget. Instrumented runner builds default to
+20,000~microseconds. Wall time includes scheduling delay and is reported separately.
+Neither an allocation check nor an observed CPU maximum establishes a worst-case
+hard-real-time scheduling guarantee.
+
+Live manipulation checks use a native read-only SHM observer to inspect the
+free objects, including lift, transport, stacking, final pose/orientation, and
+settling. Compliance error is bounded on both sides to distinguish meaningful
+yielding from either rigid tracking or excessive deflection. Live safety-event
+checks retain controller ESTOP and hardware diagnostic observations, allowing
+only events explicitly expected by the test scenario.
+
+\subsection{Runner commands and build isolation}
+Install the workspace dependencies and run from the repository root. The unified
+runner sets up ROS~2 and MuJoCo and sources the chosen install tree. A normal
+clean build deletes \code{build/}, \code{install/}, and \code{log/} before
+compiling; it preserves evidence in \code{test_artifacts/}.
+\begin{lstlisting}
+# Clean build, C++/offline Python, then both live stacks
+./src/lite6_tests/scripts/run_all_tests.sh --build --all
+
+# Existing build; --all is also the default tier
+./src/lite6_tests/scripts/run_all_tests.sh --all
+./src/lite6_tests/scripts/run_all_tests.sh --unit
+./src/lite6_tests/scripts/run_all_tests.sh --hil
+
+# Repetition and reproducible GTest order
+./src/lite6_tests/scripts/run_all_tests.sh --unit --repeat 3 --shuffle --seed 42
+
+# Separate clean instrumented builds
+./src/lite6_tests/scripts/run_all_tests.sh --coverage --unit
+./src/lite6_tests/scripts/run_all_tests.sh --sanitize address,undefined --unit
+\end{lstlisting}
+Without \code{--build}, an existing \code{install/setup.bash} is required;
+changed C++ sources/interfaces require rebuilding. Coverage and sanitizer modes
+are mutually exclusive and clean their own build/install/log trees under
+\code{test_artifacts/.coverage_workspace} or
+\code{test_artifacts/.sanitizer_workspace}. Coverage emits gcov C++ reports and,
+when unit tests are selected, offline Python coverage. Sanitizer mode runs only
+C++ GTests and excludes Python tests. It also excludes live tests because the
+external ROS controller host is not instrumented. Package execution is sequential by default;
+\code{LITE6_BUILD_JOBS} selects parallel colcon workers. Use \code{--help} for
+the complete runner interface.
+
+The normal unit tier uses \texttt{colcon test} for
+\code{lite6_planner}, \code{lite6_studio_planner}, and \code{lite6_tests}.
+For a focused rerun, first source ROS~2, set \code{MUJOCO_DIR} and
+\code{LD_LIBRARY_PATH}, and source \code{install/setup.bash}; then, for example:
+\begin{lstlisting}
+./build/lite6_tests/test_dsl_compiler_splice \
+  --gtest_filter='DslDiagnosticContractTest.*'
+\end{lstlisting}
+
+\subsection{Live isolation, persistent artifacts, and reporting}
+All tiers can run without graphical windows. Offline Qt checks default to the
+offscreen platform. Each live case starts its own backend with unique
+\code{ROS_DOMAIN_ID} and \code{LITE6_SHM_NAMESPACE} values. The debugging fixture
+starts backend nodes directly; the Studio fixture launches with
+\code{viewer:=false} \code{gui:=false}. Local DDS networking and POSIX SHM remain
+necessary even in headless mode. A socket-blocking sandbox can therefore cause
+setup failure independently of the robot logic.
+
+A cross-workspace lock excludes concurrent live sessions, and preflight rejects
+foreign simulation backends by default. The runner executes the debugging and
+Studio live tiers sequentially. Stop interactive simulations before these runs:
+multiple 10~kHz physics threads can otherwise induce freshness-watchdog failures.
+Fixtures enforce wall-time budgets, manage descendant process groups, and verify
+process/SHM cleanup. Cleanup failures fail the test; pre-existing unrelated SHM
+is distinguished from new leaks.
+
+Each invocation creates \code{test_artifacts/<UTC-run-id>_<pid>/}, or uses
+\code{LITE6_TEST_ARTIFACT_DIR}. The runner retains environment metadata,
+\code{runner.log}, unit reports, live JUnit XML, \code{summary.md},
+\code{summary.json}, and hygiene results. Live case directories also retain
+backend logs, streamed \code{telemetry.jsonl} and \code{state_messages.jsonl},
+source hashes, environment versions, safety-event checks, pytest phase outcomes,
+and \code{cleanup.json}, including on failure. Repetitions use
+\code{iteration_<n>/} directories and classify mixed pass/fail outcomes as FLAKY.
+Failure, flakiness, or leaks produce a nonzero runner exit status. Review skipped
+cases explicitly rather than treating an exit code alone as full coverage.
+
 \section{Cross-layer design implications}
 The central contract is a chain of distinct evidence: a valid source program,
 a feasible sampled reference, controller admission, successful torque writes,
@@ -2709,9 +2936,9 @@ constant-jerk phase integration, frozen-velocity LuGre state evolution, cubic
 collocation identities, the momentum identity under a consistent rigid-body model,
 and the sign of the regularized damping power. Numerical path feasibility,
 global planning optimality, complete collision avoidance, and whole-system
-passivity require additional qualifications. Production test scripts may provide
-empirical evidence, but their inventory or comments are not treated here as
-proof of those broader properties.
+passivity require additional qualifications. The regression suite in
+Section~\ref{sec:verification} provides executable checks and retained empirical
+evidence; passing those scenarios does not prove these broader properties.
 
 \appendix
 \section{Implementation reference}
@@ -2761,6 +2988,8 @@ for the corresponding models, algorithms, and interfaces.
 & IK-chain DP, bordered banded IPM, TCP derivatives, mesh and collision recovery.\\
 \sourcepath{studio_planner/src/program_compiler.cpp}{lite6_studio_planner/src/program_compiler.cpp}
 & Route selection, common verifier, \code{plan_pause_splice}, \code{replan_remaining_block}.\\
+\sourcepath{studio_planner/src/execution_tracking.cpp}{lite6_studio_planner/src/execution_tracking.cpp}
+& Base-timeline progress, stop-tail source-time mapping, correlated splice outcome resolution.\\
 \sourcepath{controllers/src/ctc_controller.cpp}{lite6_controllers/src/ctc_controller.cpp}
 & \code{update_and_write_commands}, payload, dynamics caches, damping helper, RT command handshake.\\
 \sourcepath{controllers/src/compliance_control.cpp}{lite6_controllers/src/compliance_control.cpp}
@@ -2768,7 +2997,7 @@ for the corresponding models, algorithms, and interfaces.
 \sourcepath{controllers/src/impedance_trajectory.cpp}{lite6_controllers/src/impedance_trajectory.cpp}
 & Moving impedance, filters, deviation and endpoint logic.\\
 \sourcepath{controllers/src/trajectory_execution.cpp}{lite6_controllers/src/trajectory_execution.cpp}
-& Admission, ZOH playback, splice adoption, cancellation, path/goal checks, deferred results.\\
+& Admission, ZOH playback, splice adoption, finished-goal latch, cancellation, path/goal checks, deferred results.\\
 \sourcepath{hardware/config/ros2_controllers.yaml}{lite6_hardware/config/ros2_controllers.yaml}, \sourcepath{hardware/config/controllers_compliance_mode.yaml}{lite6_hardware/config/controllers_compliance_mode.yaml}, \sourcepath{hardware/config/gripper.yaml}{lite6_hardware/config/gripper.yaml}
 & Gains, integral bounds, payload filter, compliance limits, gripper parameters.\\
 \sourcepath{hmi/hmi/sysid_engine.py}{lite6_hmi/lite6_hmi/sysid_engine.py}
@@ -2785,6 +3014,14 @@ for the corresponding models, algorithms, and interfaces.
 & In-process SPSC command queue and exclusive-slot triple buffer.\\
 \sourcepath{interfaces/msg/ControllerStatus.msg}{lite6_interfaces/msg/ControllerStatus.msg}, \sourcepath{interfaces/msg/SupervisorState.msg}{lite6_interfaces/msg/SupervisorState.msg}, \sourcepath{interfaces/msg/StudioState.msg}{lite6_interfaces/msg/StudioState.msg}, action/service definitions
 & Actual status fields, mode/result enumerations, correlation identifiers and public contracts.\\
+\sourcepath{tests/scripts/run_all_tests.sh}{lite6_tests/scripts/run_all_tests.sh},
+\sourcepath{tests/scripts/summarize_results.py}{lite6_tests/scripts/summarize_results.py},
+\sourcepath{tests/scripts/check_hygiene.py}{lite6_tests/scripts/check_hygiene.py},
+\sourcepath{tests/scripts/coverage_report.py}{lite6_tests/scripts/coverage_report.py}
+& Clean/instrumented builds, tier execution, per-case reports, cleanup checks and coverage.\\
+\sourcepath{tests/hil/hil_support.py}{lite6_tests/hil/hil_support.py} and
+\sourcepath{tests/hil/conftest.py}{lite6_tests/hil/conftest.py}
+& Fresh-world isolation, process ownership, telemetry and safety evidence, timeouts and teardown.\\
 \bottomrule
 \end{longtable}
 \normalsize
@@ -2798,13 +3035,13 @@ latexmk -pdf -interaction=nonstopmode -halt-on-error \
   -outdir=/tmp/six-axis-robot-document docs/six_axis_robot_technical_document.tex
 \end{lstlisting}
 The four PDF plots are reproducible with NumPy and Matplotlib by running
-\code{python3 docs/generate_figures.py}. The generator reads the production
+\texttt{python3 docs/generate\_figures.py}. The generator reads the production
 joint-1 friction parameters and implements the documented frozen-velocity
 recurrence. Its planning plots use explicitly declared illustrative parameters.
 These are deterministic mathematical illustrations, not stored simulation-test
 results. Distribute the \code{figures/} directory with the LaTeX source, or use
 the compiled PDF for a single-file copy. In an extracted standalone source
-bundle, run \code{latexmk -pdf six_axis_robot_technical_document.tex} from its
+bundle, run \code{latexmk} \code{-pdf} \code{six_axis_robot_technical_document.tex} from its
 root directory; the existing plots suffice. Regenerating plots requires the
 original workspace so the production friction header can be read.
 
