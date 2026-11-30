@@ -453,7 +453,7 @@ ros2 launch lite6_bringup system_bringup.launch.py
 ros2 launch lite6_bringup studio_bringup.launch.py
 ```
 
-Useful optional launch arguments for both bringup files: `viewer:=false` (disable only the 3D viewer; the HMI still starts), `viewer_shadow:=true` (enable the cyan shadow robot on startup), `viewer_shadows:=true` (enable cast shadows), and `viewer_fps:=60` (15–240 Hz).
+Useful optional launch arguments for both bringup files: `viewer:=false` (disable only the 3D viewer; the HMI still starts), `viewer_shadow:=true` (enable the cyan shadow robot on startup), and `viewer_shadows:=true` (enable cast shadows). The viewer renders at a fixed 60 FPS.
 
 The Studio bringup also supports `gui:=false`. To run it without either graphical window:
 
@@ -471,8 +471,8 @@ The AppImage is published on the project's [Releases page][latest-release]. This
 
 **Requirements:** an x86-64 Linux desktop with glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+, or a current Arch Linux), a working OpenGL driver, and an X11 or Wayland session (Wayland sessions run it through XWayland). The AppImage has been tested on Ubuntu 24.04.
 
-1. Download `Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage` from the [latest release][latest-release]. The release also lists its SHA-256 checksum.
-2. Make it executable once: in your file manager, open **Properties** and enable **Executable as Program**, or run `chmod +x Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage`.
+1. Download `Six-Axis-Robot-Sim-1.0.1-x86_64.AppImage` from the [latest release][latest-release]. The release also lists its SHA-256 checksum.
+2. Make it executable once: in your file manager, open **Properties** and enable **Executable as Program**, or run `chmod +x Six-Axis-Robot-Sim-1.0.1-x86_64.AppImage`.
 3. Double-click it. A launcher window opens. Choose **Studio** or **Debugging**, and optionally switch the 3D viewer, the shadow robot, or cast shadows on or off.
 
 Only one version runs at a time. Closing the Studio IDE or the Debugging HMI shuts the whole simulation down, and you can then start the other version from the launcher. The windows scale automatically to your screen, and the native MuJoCo viewer works as described in Method 1.
@@ -480,11 +480,11 @@ Only one version runs at a time. Closing the Studio IDE or the Debugging HMI shu
 You can also run it from a terminal:
 
 ```bash
-./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage                # launcher window
-./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage studio         # start the Studio Version directly
-./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage debug          # start the Debugging Version directly
-./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage --selftest     # check that this computer can run it
-./Six-Axis-Robot-Sim-1.0.0-x86_64.AppImage --help         # all options
+./Six-Axis-Robot-Sim-1.0.1-x86_64.AppImage                # launcher window
+./Six-Axis-Robot-Sim-1.0.1-x86_64.AppImage studio         # start the Studio Version directly
+./Six-Axis-Robot-Sim-1.0.1-x86_64.AppImage debug          # start the Debugging Version directly
+./Six-Axis-Robot-Sim-1.0.1-x86_64.AppImage --selftest     # check that this computer can run it
+./Six-Axis-Robot-Sim-1.0.1-x86_64.AppImage --help         # all options
 ```
 
 If it doesn't start, run `--selftest` from a terminal to see what is missing. On systems without FUSE, add `--appimage-extract-and-run`. Logs are written to `~/.ros/log`.

@@ -66,7 +66,7 @@ chmod +x Six-Axis-Robot-Sim-*.AppImage
 - **Isolated sessions.** Each session gets its own shared-memory namespace and a ROS domain in 50–99 (or `ROS_DOMAIN_ID`, if set). DDS discovery is limited to localhost.
 - **Shutdown and cleanup.** Closing the Studio IDE or the Debugging HMI shuts the whole stack down. The Stop button and Ctrl+C do the same. Shared-memory segments are removed afterwards.
 - **Logs.** Logs are written to `~/.ros/log`. Friction-identification recordings go to `~/.ros/lite6_sysid` (a path chosen by the code under `src/`).
-- **Viewer frame rate.** The MuJoCo viewer always runs at the bringup default of 60 FPS.
+- **Viewer frame rate.** The MuJoCo viewer always renders at 60 FPS.
 
 ### Window scaling
 

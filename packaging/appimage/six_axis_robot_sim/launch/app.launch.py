@@ -19,7 +19,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-# viewer_fps is deliberately not forwarded: the viewer runs at the bringup default (60 FPS).
+# The viewer renders at a fixed 60 FPS; the bringup files have no frame-rate argument.
 VIEWER_ARGUMENTS = ('viewer', 'viewer_shadows', 'viewer_shadow')
 # stack -> (bringup file, HMI executable, forwarded launch arguments)
 STACKS = {

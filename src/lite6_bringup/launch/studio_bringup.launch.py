@@ -48,7 +48,6 @@ def generate_launch_description():
         output='screen',
         condition=IfCondition(LaunchConfiguration('viewer')),
         parameters=[{
-            'fps': ParameterValue(LaunchConfiguration('viewer_fps'), value_type=int),
             'shadows': ParameterValue(LaunchConfiguration('viewer_shadows'), value_type=bool),
             'shadow': ParameterValue(LaunchConfiguration('viewer_shadow'), value_type=bool),
         }],
@@ -88,9 +87,6 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'gui', default_value='true', description='Open Robot Trajectory IDE PyQt5 window'
-        ),
-        DeclareLaunchArgument(
-            'viewer_fps', default_value='60', description='Render rate, 15..240 Hz'
         ),
         DeclareLaunchArgument(
             'viewer_shadows', default_value='false', description='Render cast shadows'

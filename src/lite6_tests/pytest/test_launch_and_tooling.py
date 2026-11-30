@@ -66,11 +66,10 @@ def _nodes(description):
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("launch_file,arguments,gated_nodes", [
     ("system_bringup.launch.py",
-     {"viewer": "true", "viewer_fps": "60", "viewer_shadows": "false", "viewer_shadow": "false"},
+     {"viewer": "true", "viewer_shadows": "false", "viewer_shadow": "false"},
      {("lite6_planner", "lite6_planner_node"), ("lite6_hmi", "gui_main")}),
     ("studio_bringup.launch.py",
-     {"viewer": "true", "gui": "true", "viewer_fps": "60", "viewer_shadows": "false",
-      "viewer_shadow": "false"},
+     {"viewer": "true", "gui": "true", "viewer_shadows": "false", "viewer_shadow": "false"},
      {("lite6_studio_planner", "lite6_studio_planner_node"), ("lite6_studio_hmi", "studio_gui")}),
 ])
 def test_bringup_launch_files_reference_installed_executables(launch_file, arguments, gated_nodes):

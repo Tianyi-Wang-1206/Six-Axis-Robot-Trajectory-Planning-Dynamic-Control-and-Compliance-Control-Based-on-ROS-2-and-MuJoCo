@@ -89,7 +89,7 @@ class ForeignBackendError(SessionError):
 
 @dataclasses.dataclass
 class LaunchOptions:
-    # The viewer always uses the bringup's default frame rate (60 FPS).
+    # The viewer renders at a fixed 60 FPS.
     viewer: bool = True
     viewer_shadow: bool = False
     viewer_shadows: bool = False

@@ -19,6 +19,8 @@
 namespace
 {
 using Clock = std::chrono::steady_clock;
+constexpr int kFrameRate = 60;  // Fixed render rate [Hz].
+
 int64_t now_ns()
 {
   return lite6_interfaces::shm::steady_now_ns();
@@ -29,12 +31,7 @@ class Viewer
 public:
   explicit Viewer(const rclcpp::Node::SharedPtr & node) : node_(node)
   {
-    fps_limit_ = node_->declare_parameter("fps", 60);
-    if (fps_limit_ < 15 || fps_limit_ > 240) {
-      throw std::runtime_error("fps must be in [15, 240]");
-    }
     show_shadow_ = node_->declare_parameter("shadow", false);
-    // Cast shadows amplify overlapping STL surfaces in close-up views.
     const bool shadows = node_->declare_parameter("shadows", false);
     const auto path = ament_index_cpp::get_package_share_directory("lite6_description") +
       "/mujoco/scene.xml";
@@ -127,6 +124,7 @@ public:
     if (!window_) {throw std::runtime_error("Cannot create an OpenGL window (check DISPLAY)");}
     glfwMakeContextCurrent(window_.get());
     glfwSwapInterval(1);
+    size_shadow_map(shadows);
     mjv_makeScene(model_.get(), &scene_, 512);
     const int font_scale = (content_xscale >= 1.75f || content_yscale >= 1.75f) ?
       mjFONTSCALE_200 : mjFONTSCALE_150;
@@ -170,14 +168,14 @@ public:
 
   void run()
   {
-    const auto period = std::chrono::nanoseconds(1000000000 / fps_limit_);
+    const auto period = std::chrono::nanoseconds(1000000000 / kFrameRate);
     auto deadline = Clock::now();
     auto stats_start = deadline;
     int frames = 0;
     double fps = 0;
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node_);
-    RCLCPP_INFO(node_->get_logger(), "Native MuJoCo viewer: %d FPS target; H for controls", fps_limit_);
+    RCLCPP_INFO(node_->get_logger(), "Native MuJoCo viewer: %d FPS target; H for controls", kFrameRate);
     while (rclcpp::ok() && !glfwWindowShouldClose(window_.get())) {
       executor.spin_some(std::chrono::milliseconds(0));
       poll_shm_state();
@@ -240,6 +238,26 @@ private:
   static Viewer & self(GLFWwindow * w)
   {
     return *static_cast<Viewer *>(glfwGetWindowUserPointer(w));
+  }
+  // The shadow map is allocated with the render context whether or not shadows are drawn
+  // (8192^2 depth texels take 256 MB), and MuJoCo aborts when the GPU cannot create it.
+  void size_shadow_map(bool shadows)
+  {
+    int & size = model_->vis.quality.shadowsize;
+    if (!shadows) {
+      size = 0;
+      return;
+    }
+    using GetIntegerv = void (*)(GLenum, GLint *);
+    GLint limit = 0;
+    if (auto get = reinterpret_cast<GetIntegerv>(glfwGetProcAddress("glGetIntegerv"))) {
+      get(GL_MAX_TEXTURE_SIZE, &limit);
+    }
+    if (limit > 0 && size > limit) {
+      RCLCPP_WARN(node_->get_logger(), "Shadow map reduced from %d to the GPU limit of %d texels",
+        size, static_cast<int>(limit));
+      size = limit;
+    }
   }
   void reset_camera()
   {
@@ -432,7 +450,6 @@ private:
   Clock::time_point last_state_{}, last_shadow_{};
   bool active_ = false, dirty_ = false, shadow_dirty_ = false;
   bool show_shadow_ = false, help_ = true;
-  int fps_limit_ = 60;
   double last_x_ = 0, last_y_ = 0, last_click_ = -1, click_x_ = 0, click_y_ = 0;
 };
 }  // namespace

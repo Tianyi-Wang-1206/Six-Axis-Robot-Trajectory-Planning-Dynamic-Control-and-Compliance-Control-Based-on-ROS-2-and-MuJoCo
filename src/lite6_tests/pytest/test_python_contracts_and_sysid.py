@@ -1,5 +1,6 @@
 """Tier-2 Python V&V suite: C++/Python contract parity, SHM ABI, TeachingRecording,
-synthetic closed-loop LuGre SysIdEngine identification, and preset/scene consistency.
+synthetic closed-loop LuGre SysIdEngine identification, preset/scene consistency, and the
+visual mesh and cast-shadow assets of the MuJoCo scene.
 """
 
 import ctypes
@@ -583,3 +584,151 @@ def test_scene_xml_and_studio_presets_consistency():
     assert "SetPayload(mass=0.30" in p4
     assert "SetPayload(mass=0.60" in p4
     assert "SetPayload(mass=0.0)" in p4
+
+
+# ---------------------------------------------------------------------------
+# 6. Visual Mesh Assets & Cast-Shadow Configuration Audit
+# ---------------------------------------------------------------------------
+def _read_obj(path):
+    """Positions, normals, triangle vertex indices and triangle normal indices of an OBJ."""
+    positions, normals, faces, face_normals = [], [], [], []
+    for line in path.read_text(encoding="ascii").splitlines():
+        if line.startswith("v "):
+            positions.append(line.split()[1:4])
+        elif line.startswith("vn "):
+            normals.append(line.split()[1:4])
+        elif line.startswith("f "):
+            corners = [corner.split("/") for corner in line.split()[1:]]
+            assert len(corners) == 3 and all(len(c) == 3 and c[2] for c in corners), line
+            faces.append([int(c[0]) - 1 for c in corners])
+            face_normals.append([int(c[2]) - 1 for c in corners])
+    return (np.array(positions, dtype=float), np.array(normals, dtype=float),
+            np.array(faces), np.array(face_normals))
+
+
+def _read_stl_positions(path):
+    data = path.read_bytes()
+    count = struct.unpack_from("<I", data, 80)[0]
+    record = np.dtype([("n", "<3f4"), ("v", "<9f4"), ("a", "<u2")])
+    return np.frombuffer(data, dtype=record, count=count, offset=84)["v"].reshape(-1, 3)
+
+
+def _doubled_triangles(points, min_area=1e-8):
+    """Triangles (F,3,3) whose centroid lies on another same-facing triangle.
+
+    "On" means within 3 deg and 0.1 mm, the doubled-skin tolerance of
+    tools/generate_visual_meshes.py. CAD micro-slivers below `min_area` [m^2] are ignored.
+    """
+    from scipy.spatial import cKDTree
+
+    edge1, edge2 = points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]
+    normal = np.cross(edge1, edge2)
+    area = 0.5 * np.linalg.norm(normal, axis=1)
+    normal /= 2.0 * area[:, None]
+    offset = np.einsum("ij,ij->i", normal, points[:, 0])
+    descriptor = np.column_stack([normal / math.sqrt(2.0 * 1.5e-3), offset / 2e-3])
+    pairs = cKDTree(descriptor).query_pairs(1.0, output_type="ndarray")
+    if len(pairs) == 0:
+        return 0
+    pairs = np.vstack([pairs, pairs[:, ::-1]])
+    pairs = pairs[area[pairs[:, 0]] > min_area]
+    centroid = points[pairs[:, 0]].mean(axis=1)
+    height = np.einsum("ij,ij->i", centroid - points[pairs[:, 1], 0], normal[pairs[:, 1]])
+    pairs, centroid = pairs[np.abs(height) < 1e-4], centroid[np.abs(height) < 1e-4]
+    a, v0, v1 = points[pairs[:, 1], 0], edge1[pairs[:, 1]], edge2[pairs[:, 1]]
+    w = centroid - a
+    d00, d01, d11 = (np.einsum("ij,ij->i", v0, v0), np.einsum("ij,ij->i", v0, v1),
+                     np.einsum("ij,ij->i", v1, v1))
+    d20, d21 = np.einsum("ij,ij->i", w, v0), np.einsum("ij,ij->i", w, v1)
+    denominator = d00 * d11 - d01 * d01
+    beta = (d11 * d20 - d01 * d21) / denominator
+    gamma = (d00 * d21 - d01 * d20) / denominator
+    inside = (beta > 1e-6) & (gamma > 1e-6) & (beta + gamma < 1.0 - 1e-6)
+    return len(np.unique(pairs[inside, 0]))
+
+
+def test_visual_meshes_are_clean_refined_and_smoothly_shaded():
+    """Regression for faceted links and the over-bright link4/link5 skins under cast shadows.
+
+    The visual meshes must be the refined OBJs of tools/generate_visual_meshes.py: no repeated
+    or doubled (coplanar, same-facing) triangles, which MuJoCo's additive shadow-light pass
+    lights twice; per-corner smooth normals instead of one flat normal per triangle; and a
+    surface that stays on the source STL shell.
+    """
+    mujoco_dir = pathlib.Path(get_package_share_directory("lite6_description")) / "mujoco"
+    root = ET.parse(mujoco_dir / "lite6.xml").getroot()
+    meshdir = mujoco_dir / root.find("compiler").attrib["meshdir"]
+    files = {m.attrib.get("name", pathlib.Path(m.attrib["file"]).stem): meshdir / m.attrib["file"]
+             for m in root.iter("mesh")}
+    visual = [g.attrib["mesh"] for g in root.iter("geom") if g.attrib.get("class") == "visual"]
+    assert len(visual) == 10
+
+    for name in visual:
+        path = files[name]
+        assert path.suffix == ".obj", f"{name}: visual mesh {path.name} is not a generated OBJ"
+        assert "tools/generate_visual_meshes.py" in path.read_text(encoding="ascii")[:400], name
+        positions, normals, faces, face_normals = _read_obj(path)
+        assert np.isfinite(positions).all() and np.isfinite(normals).all(), name
+        assert np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-4), name
+
+        # No repeated triangle, also not through two vertices at the same position.
+        position_id = np.unique(np.round(positions / 1e-9).astype(np.int64), axis=0,
+                                return_inverse=True)[1].reshape(-1)
+        keys = np.sort(position_id[faces], axis=1)
+        assert len(np.unique(keys, axis=0)) == len(faces), f"{name}: repeated triangles"
+        corners = positions[faces]
+        area2 = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+        assert area2.min() > 0.0, f"{name}: degenerate triangles"
+        assert _doubled_triangles(positions[faces]) == 0, f"{name}: doubled surface triangles"
+
+        # Smooth shading: most triangles interpolate different corner normals.
+        smooth = (face_normals[:, 0] != face_normals[:, 1]) | (face_normals[:, 1] != face_normals[:, 2])
+        assert smooth.mean() > 0.5, f"{name}: only {smooth.mean():.0%} smoothly shaded triangles"
+
+        # The curved patches refine the source shell; they must not bulge away from it.
+        source = _read_stl_positions(path.with_suffix(".stl"))
+        assert np.abs(positions.min(axis=0) - source.min(axis=0)).max() < 5e-4, name
+        assert np.abs(positions.max(axis=0) - source.max(axis=0)).max() < 5e-4, name
+
+
+def test_cast_shadow_map_covers_the_workspace_at_fine_resolution():
+    """Regression for jagged cast-shadow edges on the robot and the objects on the bench.
+
+    MuJoCo's classic renderer samples the shadow map without filtering, so the texel size on
+    the robot sets the stair-step size. The single shadow-casting key light must use a large
+    map and a frustum (2 * cutoff * shadowscale, MuJoCo's own orientation) that is tight
+    around the bench, its legs, the robot's reach and the window sills.
+    """
+    scene = ET.parse(pathlib.Path(get_package_share_directory("lite6_description"))
+                     / "mujoco" / "scene.xml").getroot()
+    size = int(scene.find("visual/quality").attrib["shadowsize"])
+    scale = float(scene.find("visual/map").attrib.get("shadowscale", "0.6"))
+    lights = [light for light in scene.iter("light") if light.attrib.get("castshadow") == "true"]
+    assert len(lights) == 1
+    light = lights[0]
+    assert light.attrib.get("directional", "false") == "false"
+    position = np.array([float(x) for x in light.attrib["pos"].split()])
+    forward = np.array([float(x) for x in light.attrib["dir"].split()])
+    forward /= np.linalg.norm(forward)
+    half_angle = math.radians(float(light.attrib["cutoff"]) * scale)
+
+    # mjr_orthoVec / mjr_lookAt: the square shadow frustum's side and up axes.
+    up = np.cross(forward, [-1.0, 0.0, 0.0])
+    if up @ up <= 0.01:
+        up = np.cross(forward, [0.0, 1.0, 0.0])
+    side = np.cross(forward, up / np.linalg.norm(up))
+    side /= np.linalg.norm(side)
+    up = np.cross(side, forward)
+
+    bench = [[x, y, z] for x in (-0.92, 1.52) for y in (-0.78, 0.78) for z in (0.0, -0.12)]
+    legs = [[x, y, -0.8] for x in (-0.80, 1.40) for y in (-0.65, 0.65)]
+    reach = [[x, y, z] for x in (-0.5, 0.6) for y in (-0.55, 0.55) for z in (0.0, 0.95)]
+    sills = [[x, y, z] for x in (-2.3, -0.3, 0.3, 2.3) for y in (2.70, 2.92) for z in (-0.1, 0.46)]
+    rays = np.array(bench + legs + reach + sills) - position
+    depth = rays @ forward
+    assert (depth > 0).all()
+    spread = np.abs(np.column_stack([rays @ side, rays @ up])).max(axis=1) / depth
+    assert spread.max() < math.tan(half_angle), "shadow frustum misses part of the scene"
+
+    texel = 2.0 * np.linalg.norm(np.array([0.0, 0.0, 0.3]) - position) * math.tan(half_angle) / size
+    assert size >= 8192 and texel < 0.6e-3, f"{texel * 1e3:.2f} mm shadow texels on the robot"

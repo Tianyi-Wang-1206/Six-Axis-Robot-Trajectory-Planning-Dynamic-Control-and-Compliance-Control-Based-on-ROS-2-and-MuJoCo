@@ -45,7 +45,6 @@ def generate_launch_description():
         output='screen',
         condition=IfCondition(LaunchConfiguration('viewer')),
         parameters=[{
-            'fps': ParameterValue(LaunchConfiguration('viewer_fps'), value_type=int),
             'shadows': ParameterValue(LaunchConfiguration('viewer_shadows'), value_type=bool),
             'shadow': ParameterValue(LaunchConfiguration('viewer_shadow'), value_type=bool),
         }],
@@ -73,8 +72,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument('viewer', default_value='true', description='Open native MuJoCo window'),
-        DeclareLaunchArgument('viewer_fps', default_value='60', description='Render rate, 15..240 Hz'),
-        DeclareLaunchArgument('viewer_shadows', default_value='false', description='Render cast shadows (may show mesh artifacts)'),
+        DeclareLaunchArgument('viewer_shadows', default_value='false', description='Render cast shadows'),
         DeclareLaunchArgument('viewer_shadow', default_value='false', description='Show cyan target robot'),
         control_node, robot_description_pub_node, viewer_node, ctc_spawner,
         # 2. Launch the planner and HMI after the direct trajectory CTC controller is ready.
