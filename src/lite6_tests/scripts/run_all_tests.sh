@@ -169,11 +169,10 @@ if [[ -z "${AMENT_PREFIX_PATH:-}" ]]; then
   fi
   source "$ROS_SETUP"
 fi
-export MUJOCO_DIR="${MUJOCO_DIR:-$WS_ROOT/mujoco-3.9.0}"
-export LD_LIBRARY_PATH="$MUJOCO_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 set -u
-if [[ ! -d "$MUJOCO_DIR/lib" ]]; then
-  echo "Error: MuJoCo not found at MUJOCO_DIR=$MUJOCO_DIR." >&2
+BUNDLED_MUJOCO_DIR="$WS_ROOT/mujoco-3.9.0"
+if [[ ! -d "$BUNDLED_MUJOCO_DIR/lib" && ! -d "${MUJOCO_DIR:-}/lib" ]]; then
+  echo "Error: Bundled MuJoCo not found at $BUNDLED_MUJOCO_DIR." >&2
   exit 3
 fi
 
@@ -238,7 +237,8 @@ json.dump({
     "git_dirty_files": run("git", "-C", "$WS_ROOT", "status", "--porcelain").splitlines(),
     "host": platform.uname()._asdict(), "nproc": os.cpu_count(),
     "python": sys.version, "compiler": run("c++", "--version").splitlines()[:1],
-    "ros_distro": os.environ.get("ROS_DISTRO"), "mujoco_dir": os.environ.get("MUJOCO_DIR"),
+    "ros_distro": os.environ.get("ROS_DISTRO"),
+    "mujoco_dir": "$BUNDLED_MUJOCO_DIR" if os.path.isdir("$BUNDLED_MUJOCO_DIR/lib") else os.environ.get("MUJOCO_DIR"),
     "cpu_budget_us": os.environ.get("LITE6_TEST_UPDATE_CPU_BUDGET_US", "1000"),
 }, open(sys.argv[1], "w"), indent=2)
 PY

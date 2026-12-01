@@ -410,16 +410,14 @@ All three run the same software: the Debugging Version and the Studio Version on
 
 * **Target platform:** Ubuntu 24.04 on Linux **x86-64**, ROS 2 Jazzy, C++17, Python 3.12, and an OpenGL-capable graphical desktop for the viewer and HMIs. The bundled MuJoCo shared library is an x86-64 binary; other architectures require a matching MuJoCo build and are not covered by this reproduction guide.
 * **Keeping your system unchanged:** If you just want to run the simulator, use the [pre-built AppImage](#method-2-run-the-pre-built-appimage). If you want to develop in an isolated environment instead, I encourage building the workspace inside **Distrobox** or **Docker**. Please note that GPU/OpenGL forwarding, X11/Wayland display access, or `SCHED_FIFO` thread-priority permissions may introduce compatibility issues depending on your host configuration.
-* **Bundled MuJoCo 3.9.0:** The `mujoco-3.9.0/` directory provides the headers and library used by this workspace. The build and verification instructions below target this version; compatibility with other versions is not established by these tests.
+* **Bundled MuJoCo 3.9.0:** The `mujoco-3.9.0/` directory provides the headers and library used by this workspace. When building the workspace, `lite6_hardware` locates, links, and installs the bundled `libmujoco.so.3.9.0` directly (with embedded RPATHs and standard ROS 2 package library hooks), so you do not need to set `MUJOCO_DIR` or modify `LD_LIBRARY_PATH`. To override the bundled MuJoCo path (for example, on another architecture), pass `--cmake-args -DMUJOCO_DIR=/path/to/mujoco` to `colcon build`. The build and verification instructions below target this bundled version; compatibility with other versions is not established by these tests.
 
-#### 1. Configure ROS 2 and MuJoCo Environment Variables
+#### 1. Source ROS 2
 
-Run all commands below from the repository root so that CMake and the dynamic linker can locate the MuJoCo engine:
+Run all commands below from the repository root:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-export MUJOCO_DIR="$PWD/mujoco-3.9.0"
-export LD_LIBRARY_PATH="$MUJOCO_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
 #### 2. Install Dependencies via `rosdep`
@@ -502,7 +500,7 @@ The version number comes from [`packaging/appimage/VERSION`](packaging/appimage/
 
 ## Running the Tests
 
-Use the unified runner, [run_all_tests.sh](src/lite6_tests/scripts/run_all_tests.sh), from the repository root after installing dependencies as in [Method 1](#method-1-build-from-source-in-the-ros-2-workspace) (the tests run against the source workspace, not the AppImage). It configures ROS 2 and MuJoCo, sources the selected install tree, runs the selected tiers, summarizes individual test cases, and checks for leaked backend processes and test shared-memory segments.
+Use the unified runner, [run_all_tests.sh](src/lite6_tests/scripts/run_all_tests.sh), from the repository root after installing dependencies as in [Method 1](#method-1-build-from-source-in-the-ros-2-workspace) (the tests run against the source workspace, not the AppImage). It sources ROS 2 (if not already sourced) and the selected install tree, runs the selected tiers, summarizes individual test cases, and checks for leaked backend processes and test shared-memory segments.
 
 For a clean build followed by the complete regression suite:
 
@@ -554,9 +552,10 @@ Coverage and sanitizer builds use private trees under `test_artifacts/.coverage_
 
 The controller audit checks heap allocations and measures control-thread CPU time separately from wall time. Its default CPU budget is `1000` microseconds per audited update; `LITE6_TEST_UPDATE_CPU_BUDGET_US` overrides it, and instrumented runs default to `20000`. These are empirical checks of exercised paths, not hard-real-time certification. `LITE6_BUILD_JOBS` optionally selects parallel colcon workers; the runner defaults to sequential package builds.
 
-To rerun just the DSL diagnostic cases after a build, configure the environment as in the reproduction guide, then run:
+To rerun just the DSL diagnostic cases after a build, source ROS 2 and the workspace install tree, then run:
 
 ```bash
+source /opt/ros/jazzy/setup.bash
 source install/setup.bash
 ./build/lite6_tests/test_dsl_compiler_splice --gtest_filter='DslDiagnosticContractTest.*'
 ```

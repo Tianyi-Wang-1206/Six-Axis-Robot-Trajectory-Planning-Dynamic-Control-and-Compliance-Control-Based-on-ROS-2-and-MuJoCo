@@ -52,14 +52,6 @@ if(BUILD_TESTING)
   target_link_libraries(lite6_test_observer pinocchio::pinocchio)
   install(TARGETS lite6_test_observer LIBRARY DESTINATION lib)
 
-  set(MUJOCO_DIR $ENV{MUJOCO_DIR})
-  if(NOT MUJOCO_DIR)
-    set(MUJOCO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../mujoco-3.9.0")
-  endif()
-  get_filename_component(MUJOCO_DIR "${MUJOCO_DIR}" ABSOLUTE)
-  set(CMAKE_BUILD_RPATH "${MUJOCO_DIR}/lib")
-  set(CMAKE_INSTALL_RPATH "${MUJOCO_DIR}/lib")
-
   # 1. Interfaces, Lock-Free IPC, POSIX SHM, C-Bridge, and Validation Contract Fuzzing
   ament_add_gtest(test_interfaces_ipc
     test/test_interfaces_ipc.cpp
@@ -142,8 +134,6 @@ if(BUILD_TESTING)
     TIMEOUT 180
   )
   if(TARGET test_hardware_physics_lugre_gripper)
-    target_include_directories(test_hardware_physics_lugre_gripper PRIVATE "${MUJOCO_DIR}/include")
-    target_link_directories(test_hardware_physics_lugre_gripper PRIVATE "${MUJOCO_DIR}/lib")
     ament_target_dependencies(test_hardware_physics_lugre_gripper
       rclcpp
       rclcpp_lifecycle
@@ -156,7 +146,7 @@ if(BUILD_TESTING)
       lite6_description
     )
     target_link_libraries(test_hardware_physics_lugre_gripper
-      mujoco Eigen3::Eigen pinocchio::pinocchio Threads::Threads
+      Eigen3::Eigen pinocchio::pinocchio Threads::Threads
     )
   endif()
 
